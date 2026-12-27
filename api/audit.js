@@ -249,7 +249,7 @@ RULES:
    - "in_scope": clearly covered by original deliverables or included revision rounds (estimated_hours: 0, suggested_price: 0, value_price: 0, value_rationale: "", included: false).
    - "out_of_scope": clearly new deliverables, extra assets, or extra work beyond original scope (estimate realistic hours, suggested_price = Math.round(estimated_hours * ${hourlyRate}), value_price = realistic flat value-based fee reflecting business outcome/revenue/urgency typically 1.35x to 2x hourly, value_rationale = 4-8 word business outcome anchor, included: true).
    - "needs_clarification": ambiguous requests, rush deadlines, or terms not explicitly defined in original scope (provide both suggested_price and value_price + value_rationale; included: false by default so freelancer decides).
-3. Keep "reason" to 1 sharp sentence comparing against the original scope.
+3. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
 4. Draft 3 concise, natural, non-robotic WhatsApp/email replies ("friendly", "firm", "agency") that:
    - Acknowledge any in-scope fixes happily at no charge.
    - Present the out-of-scope extras with {{EXTRA_TOTAL}} and {{GRAND_TOTAL}} placeholders cleanly without sounding defensive.

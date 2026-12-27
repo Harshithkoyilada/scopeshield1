@@ -570,7 +570,7 @@ export default function App() {
     if (curr === form.currency) return;
     // Convert stored amounts (approx ₹83 = $1) instead of only relabelling.
     const factor = curr === 'USD' ? 1 / 83 : 83;
-    const conv = (n) => Math.max(0, Math.round((Number(n) || 0) * factor));
+    const conv = (n) => Math.max(0, (Number(n) || 0) * factor); // keep decimals; display rounds, round-trip stays exact
     setForm((f) => ({
       ...f,
       currency: curr,
