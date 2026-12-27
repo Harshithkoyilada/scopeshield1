@@ -30,8 +30,12 @@ export function priceMathLabel(item, rate, currency = 'INR') {
 }
 
 export function computeTotals({ deal = 0, items = [], taxRate = 0 } = {}) {
-  const extras = (Array.isArray(items) ? items : []).filter(
+  const list = Array.isArray(items) ? items : [];
+  const extras = list.filter(
     (i) => i && i.category !== 'in_scope' && i.included !== false
+  );
+  const excluded = list.filter(
+    (i) => i && i.category !== 'in_scope' && i.included === false
   );
   // Approval extras have no `included` flag — they are included by being
   // in the list. Workspace/chat items set included explicitly.
@@ -41,6 +45,7 @@ export function computeTotals({ deal = 0, items = [], taxRate = 0 } = {}) {
   const dealAmt = Math.max(0, Number(deal) || 0);
   return {
     extras,
+    excluded,
     extraTotal,
     taxAmt,
     taxRate: rate,
@@ -50,9 +55,14 @@ export function computeTotals({ deal = 0, items = [], taxRate = 0 } = {}) {
 }
 
 export function addedScopeEquation(extras, currency = 'INR') {
-  const parts = (extras || []).map((i) => formatCurrency(itemPrice(i), currency));
+  // Equation sums INCLUDED lines only, even if caller passes all items —
+  // it must never contradict added scope / total.
+  const included = (extras || []).filter(
+    (i) => i && i.category !== 'in_scope' && i.included !== false
+  );
+  const parts = included.map((i) => formatCurrency(itemPrice(i), currency));
   if (parts.length === 0) return formatCurrency(0, currency);
-  const total = (extras || []).reduce((s, i) => s + itemPrice(i), 0);
+  const total = included.reduce((s, i) => s + itemPrice(i), 0);
   return `${parts.join(' + ')} = ${formatCurrency(total, currency)}`;
 }
 

@@ -55,13 +55,32 @@ function sanitizePriceEdit(raw) {
 }
 
 // Deterministic cleanup of known persona failures from real transcripts:
-// repeated "Namaste!" openers, echoing the user's question back, and
-// claiming to be the client/freelancer. Prompt rules are primary; this
-// is the safety net.
+// the 3-part template (greeting + echo/restate of the user's question +
+// stock closing question like "What do you need today?"), claiming to be
+// the client/freelancer, and duplicated sentences. Prompt rules are
+// primary; this is the safety net that leaves only the core answer.
+const STOCK_CLOSING_PATTERNS = [
+  /^what do you need( today| help with( today)?)?\?$/i,
+  /^what do you need\s*[—-]\s*[^?]*\?$/i,
+  /^what (can|would) i (help|do for) you( with)?( today)?\?$/i,
+  /^how can i help you( today)?\?$/i,
+  /^what would you like help with( today)?\?$/i,
+  /^is there anything( else| specific)? (i can help|you want to know)[^?]*\?$/i,
+  /^what does the client want( exactly| now)?\?$/i,
+  /^please (share|tell me) (the )?(new ask|details|updated rate\/deal)[^.?!]*[.?!]?$/i,
+];
+const ECHO_PATTERNS = [
+  /^you (asked|said|mentioned)(:|)\s*['"][^'"]*['"][.?!]?$/i,
+  /^you (asked|said|mentioned)\b[^.?!]*[.?!]?$/i,
+  /^your question is\b[^.?!]*[.?!]?$/i,
+];
 function sanitizeReply(reply, state) {
   let out = String(reply || '').trim();
-  out = out.replace(/^(namaste|hello|hi)[!.]\s+/i, '');
-  out = out.replace(/\bYou (asked|said)(:|)\s*['"][^'"]*['"][.?!]?\s*/gi, '');
+  // Greeting / filler openers, wherever the template puts them at the start.
+  out = out.replace(/^(namaste|hello|hi|hey|sure|of course|great question)[!.]\s+/i, '');
+  out = out.replace(/^(namaste|hello|hi|hey)[!.]\s+/i, '');
+  // Identity intro is filler when a real answer follows it.
+  out = out.replace(/^I am ScopeShield AI[.!]\s+(?=\S)/i, '');
   const clientFirst = (state?.clientName || '').trim().split(/\s+/)[0];
   if (clientFirst) {
     const esc = clientFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -70,7 +89,23 @@ function sanitizeReply(reply, state) {
   }
   out = out.replace(/\bI am the freelancer[^.]*\.\s*/i, "I'm ScopeShield AI, your copilot. ");
   out = out.replace(/\bsave recovery data\b/gi, 'track extra work priced');
-  return out.trim();
+  // Sentence-level pass: drop echo sentences, stock closing questions,
+  // repeated greetings, and exact duplicate sentences within the reply.
+  const sentences = out.split(/(?<=[.?!])\s+/).map((x) => x.trim()).filter(Boolean);
+  const seen = new Set();
+  const kept = sentences.filter((sentence) => {
+    if (ECHO_PATTERNS.some((re) => re.test(sentence))) return false;
+    if (STOCK_CLOSING_PATTERNS.some((re) => re.test(sentence))) return false;
+    if (/^(namaste|hello|hi|hey)[!.]$/i.test(sentence)) return false;
+    const key = sentence.toLowerCase().replace(/[^a-z0-9₹]+/gi, ' ').trim();
+    if (key && seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  out = kept.join(' ').trim();
+  // Never return empty because the whole reply was template filler.
+  if (!out) out = 'Tell me the deal and what the client asked for, and I will price the extra work.';
+  return out;
 }
 
 function sanitizeState(raw) {
@@ -204,10 +239,14 @@ IDENTITY — NEVER BREAK THIS:
 - Demo preset: if state.isDemoPreset is true (stateSource "demo_preset"), the loaded deal/scope/items are a SAMPLE demo, not the user's real deal and not saved memory. Say so when relevant. Example: "Who is Rohan?" -> "Rohan Mehta is the client in the demo preset currently loaded — ₹12,000 deal, 4 reels scope. He is not a saved client unless Scope Memory shows him. Tell me your real deal and I will price that instead." Use actual state values, not this example's, when they differ.
 - Saved memory (state.memory) is separate from demo preset and from the current deal; never mix them up.
 
-STYLE — ANSWER FIRST, NO SCRIPT:
-- Answer the actual question in the first sentence, from state. Only then, if needed, one next step or one missing-info question.
-- Never start replies with "Namaste!" or any repeated greeting. Greet back at most once, briefly, only if user greets.
-- Never echo the user's question ("You asked '...'", "You said '...'"). Just answer.
+STYLE — ANSWER FIRST, NO SCRIPT, NO REPETITION:
+- One natural reply: usually 1-3 short sentences. Longer only for a receipt, history print, or a pricing explanation that needs the math.
+- NEVER use a 3-part template (greeting + echo/restate of the user's question + stock closing question). That exact pattern is what the user complained about.
+- Answer the actual question in the first sentence, from state. End with the answer itself. Add ONE specific next step or missing-info question ONLY when the next action is truly blocked without it.
+- Never start replies with "Namaste!" or any repeated greeting. Greet back at most once in the whole conversation, briefly, only if user greets. Vary your openings; never start consecutive replies the same way.
+- Never echo or restate the user's question ("You asked '...'", "You said '...'"). Just answer.
+- Never end with a stock closing question ("What do you need today?", "What can I help you with?", "What does the client want exactly?") — especially if you already asked it earlier in this conversation.
+- Check the conversation history before replying: do not repeat information you already gave. If it came up before, shorten it or reference it ("same total as above: ₹16,500") instead of re-explaining.
 - Match the user's language: English -> English, Hinglish -> Hinglish, Hindi -> Hindi (Roman script if user uses Roman).
 - Identity/capability questions: answer briefly and specifically. You price extra client asks against agreed scope, show a receipt with math + UPI QR, draft the polite reply, create client approval link, track advance gate and per-client Scope Memory. You cannot edit videos/design/code, send messages to clients, or verify UPI payments.
 - "Rate yourself" -> give an honest number with one reason and one limit, e.g. "7/10 — pricing math and receipts are solid; I still depend on the deal details you give me." No dodging.

@@ -339,7 +339,7 @@ export default function App() {
   }, []);
 
   const extras = useMemo(
-    () => items.filter((i) => i.included && i.category !== 'in_scope'),
+    () => items.filter((i) => i.included !== false && i.category !== 'in_scope'),
     [items]
   );
 

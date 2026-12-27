@@ -25,7 +25,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   );
   const originalDeal = Number(quoteData.originalDeal) || 0;
   const taxRate = Number(quoteData.taxRate) || 0;
-  const { extraTotal, taxAmt, grand: grandTotal } = computeTotals({
+  const { extras: includedExtras, excluded: excludedExtras, extraTotal, taxAmt, grand: grandTotal } = computeTotals({
     deal: originalDeal,
     items: extras,
     taxRate,
@@ -239,7 +239,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               </span>
             </div>
 
-            {extras.map((ex, idx) => (
+            {includedExtras.map((ex, idx) => (
               <div
                 key={`${ex.title}-${idx}`}
                 className="flex justify-between items-start gap-4 py-2 border-b border-[#F1EFE9]"
@@ -256,9 +256,23 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               </div>
             ))}
 
+            {excludedExtras.map((ex, idx) => (
+              <div
+                key={`excluded-${ex.title}-${idx}`}
+                className="flex justify-between items-start gap-4 py-2 border-b border-[#F1EFE9] opacity-70"
+              >
+                <div>
+                  <div className="font-semibold text-[#5C636E] line-through">{ex.title} (not included)</div>
+                  <div className="text-xs font-mono text-[#5C636E]">
+                    {priceMathLabel(ex, ex.rate, currency)} — excluded from total
+                  </div>
+                </div>
+                <span className="font-mono font-semibold text-[#5C636E]">Not included</span>
+              </div>
+            ))}
             <div className="flex justify-between py-1 text-[#0F766E] font-semibold">
               <span>Added scope</span>
-              <span className="font-mono">{addedScopeEquation(extras, currency)}</span>
+              <span className="font-mono">{addedScopeEquation(includedExtras, currency)}</span>
             </div>
             {taxRate > 0 && (
               <div className="flex justify-between py-1 text-[#5C636E]">

@@ -766,7 +766,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                       free ? 'text-[#5C636E]' : 'text-[#0F766E]'
                     }`}
                   >
-                    {free ? 'Free' : `+${formatCurrency(price, 'INR')}`}
+                    {free ? 'Free' : excluded ? 'Not included' : `+${formatCurrency(price, 'INR')}`}
                   </dd>
                 </div>
               );

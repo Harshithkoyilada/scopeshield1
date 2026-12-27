@@ -169,7 +169,7 @@ RULES:
 2. Classify each distinct client request into EXACTLY ONE category:
    - "in_scope": clearly covered by original deliverables or included revision rounds (estimated_hours: 0, suggested_price: 0, value_price: 0, value_rationale: "", included: false).
    - "out_of_scope": clearly new deliverables, extra assets, or extra work beyond original scope (estimate realistic hours, suggested_price = Math.round(estimated_hours * ${hourlyRate}), value_price = realistic flat value-based fee reflecting business outcome/revenue/urgency typically 1.35x to 2x hourly, value_rationale = 4-8 word business outcome anchor, included: true).
-   - "needs_clarification": ambiguous requests, rush deadlines, or terms not explicitly defined in original scope (provide both suggested_price and value_price + value_rationale; included: false by default so freelancer decides).
+   - "needs_clarification": ONLY genuinely ambiguous requests or undefined terms (provide both suggested_price and value_price + value_rationale; included: false so freelancer decides). A deadline alone ("tomorrow", "by tonight") does NOT make a clear new deliverable needs_clarification — the deliverable stays "out_of_scope" included: true; add a separate rush item only if rush delivery itself is an explicit extra ask.
 3. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
 4. Draft 3 concise, natural, non-robotic WhatsApp/email replies ("friendly", "firm", "agency") that:
    - Acknowledge any in-scope fixes happily at no charge.
@@ -258,6 +258,11 @@ Return ONLY valid JSON matching this exact schema:
       const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
       const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
       if (bookCovered) category = 'in_scope';
+      // A price-book flat deliverable is clearly extra work with an agreed
+      // rate — a deadline word ("tomorrow") must not demote it to
+      // needs_clarification/excluded (live bug: receipt lines priced but
+      // added scope ₹0).
+      if (bookFlat && category !== 'in_scope') category = 'out_of_scope';
       const hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
       // One price truth: price-book flat rate when the deliverable matches
       // the freelancer's book; otherwise ALWAYS hours × rate. Model prices
@@ -288,7 +293,10 @@ Return ONLY valid JSON matching this exact schema:
           category === 'in_scope'
             ? ''
             : String(item.value_rationale || 'Outcome-based flat deliverable fee'),
-        included: category === 'out_of_scope' ? item.included !== false : Boolean(item.included),
+        // Deterministic: priced out-of-scope work is included by default
+        // (model included:false ignored); needs_clarification stays
+        // excluded until freelancer toggles it on; in-scope is free.
+        included: category === 'out_of_scope',
         flat_fee: Boolean(bookFlat),
         price_basis: bookFlat || bookCovered ? 'price_book' : 'hours',
         price_book_label: bookFlat?.label || bookCovered?.label || '',
