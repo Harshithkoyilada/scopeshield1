@@ -2124,6 +2124,9 @@ export default function App() {
           rate: form.hourlyRate,
           scope: form.originalScope,
           chat: form.clientChat,
+          isDemoPreset: auditModeBadge === 'Demo preset',
+          stateSource: auditModeBadge === 'Demo preset' ? 'demo_preset' : 'user_deal',
+          presetLabel: PRESETS[presetKey]?.label || '',
         }}
         onAuditSync={handleChatAuditSync}
         onUpiChange={setPaymentInfo}
