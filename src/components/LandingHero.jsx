@@ -57,7 +57,7 @@ export default function LandingHero({ onTryChat }) {
         aria-hidden="true"
       />
 
-      <div className="relative max-w-6xl mx-auto px-4 sm:px-6 pt-12 pb-14 lg:pt-16 lg:pb-20 grid grid-cols-1 lg:grid-cols-2 gap-12 items-center">
+      <div className="relative max-w-6xl mx-auto px-3 sm:px-6 pt-8 pb-10 sm:pt-12 sm:pb-14 lg:pt-16 lg:pb-20 grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-12 items-center">
         <div>
           <p className="inline-flex items-center gap-2 rounded-full bg-white border border-[#E5E3DC] px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-[#0F766E]">
             <span className="w-2 h-2 rounded-full bg-[#0F766E]" aria-hidden="true" />
@@ -106,7 +106,7 @@ export default function LandingHero({ onTryChat }) {
           </p>
         </div>
 
-        <div className="hero-stage relative mx-auto w-full max-w-md lg:max-w-none px-2 sm:px-8">
+        <div className="hero-stage relative mx-auto w-full max-w-md lg:max-w-none px-3 sm:px-8">
           <div
             ref={cardRef}
             onPointerMove={handleMove}

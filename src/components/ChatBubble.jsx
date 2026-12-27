@@ -7,9 +7,10 @@ import {
 } from '../utils/intake';
 import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from '../utils/pricing';
 import { toSpokenText, spokenReceiptSummary } from '../utils/speech';
-import { advanceFor, advanceLabel, ADVANCE_PCT } from '../utils/advance';
+import { advanceFor, advanceLabel } from '../utils/advance';
+import { profileHasRateOrUpi } from '../utils/profile';
 import { memorySummaryForChat } from '../utils/scopeMemory';
-import { downloadReceiptImage, shareReceiptWhatsApp } from '../utils/receipt';
+import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
 
 const GREETING =
   'Hi! How can I help you? Tell me your deal and what the client asked for.';
@@ -92,7 +93,10 @@ async function postJson(path, body) {
   }
 }
 
-export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync, onUpiChange }) {
+export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync, onUpiChange, onSaveProfile }) {
+  const advancePct = workspace.advancePct ?? 50;
+  const profile = workspace.profile || {};
+  const profileRate = profile.hourlyRate || null;
   const [messages, setMessages] = useState([{ id: nextId(), role: 'bot', text: GREETING }]);
   const [input, setInput] = useState('');
   const [typing, setTyping] = useState(false);
@@ -214,6 +218,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         currency: 'INR',
         originalDeal: d.deal,
         clientName: d.clientName || workspace.clientName,
+        priceBook: workspace.priceBook || [],
       });
       if (!res.ok) {
         throw new Error(
@@ -271,6 +276,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             : `Saved to Scope Memory for ${receipt.clientName} on this device — ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far.`
         );
       }
+      // Onboarding: offer once per session to save rate/UPI as profile
+      // defaults, only when no profile rate/UPI is saved yet.
+      if (items.length > 0 && !profileHasRateOrUpi(profile)) {
+        let offered = false;
+        try { offered = sessionStorage.getItem('scopeshield_profile_offered') === '1'; } catch { offered = false; }
+        if (!offered) {
+          try { sessionStorage.setItem('scopeshield_profile_offered', '1'); } catch { /* ignore */ }
+          push({
+            role: 'bot',
+            type: 'saveProfile',
+            text: 'Save your rate/UPI for next time?',
+            saveRate: receipt.rate || null,
+            saveUpi: receipt.upiId || '',
+          });
+        }
+      }
     } catch (err) {
       push({
         role: 'bot',
@@ -305,9 +326,12 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     }
     setStage(null);
     if (!d.rate) {
-      d = { ...d, rate: DEFAULT_RATE };
+      const fallbackRate = profileRate || DEFAULT_RATE;
+      d = { ...d, rate: fallbackRate };
       botSay(
-        `Using ${formatCurrency(DEFAULT_RATE, 'INR')}/hr for pricing — tell me if your rate is different. Auditing now…`
+        profileRate
+          ? `Using your saved rate ${formatCurrency(fallbackRate, 'INR')}/hr. Auditing now…`
+          : `Using ${formatCurrency(DEFAULT_RATE, 'INR')}/hr for pricing — tell me if your rate is different. Auditing now…`
       );
     } else {
       botSay('Got it — auditing the extra work now…');
@@ -331,13 +355,21 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         : null;
     const clientForMemory = r?.clientName || d.clientName || workspace.clientName || '';
     return {
+      profile: {
+        displayName: profile.displayName || '',
+        hourlyRate: profileRate,
+        upiId: profile.upiId || '',
+        taxRate: workspace.taxRate || 0,
+        advancePct,
+      },
+      priceBook: workspace.priceBook || [],
       memory: workspace.scopeMemory
         ? memorySummaryForChat(workspace.scopeMemory, clientForMemory)
         : null,
       advance: totals
         ? {
-            pct: ADVANCE_PCT,
-            amount: advanceFor(totals.grand, ADVANCE_PCT),
+            pct: advancePct,
+            amount: advanceFor(totals.grand, advancePct),
             total: totals.grand,
             status: workspace.gateStatus || 'awaiting_approval',
           }
@@ -376,7 +408,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         ? {
             auditId: `chat-${Date.now()}`,
             deal: draft.deal || workspace.deal || 0,
-            rate: draft.rate || workspace.rate || DEFAULT_RATE,
+            rate: draft.rate || profileRate || workspace.rate || DEFAULT_RATE,
             clientName: draft.clientName || workspace.clientName,
             scope: draft.scope || workspace.scope || '',
             chat: draft.chat || workspace.chat || '',
@@ -480,7 +512,10 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     } else if (stage === 'needAsk') {
       merged = { ...merged, chat: parsed.clientChat || text };
     }
-    if (!merged.upiId && workspace.upiId) merged = { ...merged, upiId: workspace.upiId };
+    if (!merged.upiId && (profile.upiId || workspace.upiId)) {
+      merged = { ...merged, upiId: profile.upiId || workspace.upiId };
+    }
+    if (!merged.rate && profileRate) merged = { ...merged, rate: profileRate };
     setDraft(merged);
 
     // 2) Complete requirement -> straight to audit. Rate defaults with a
@@ -613,13 +648,15 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       pricingMode: 'hourly',
       taxRate: workspace.taxRate,
       paymentInfo: receipt.upiId || '',
-      advancePct: ADVANCE_PCT,
-      advanceAmount: advanceFor(grand, ADVANCE_PCT),
+      advancePct: advancePct,
+      advanceAmount: advanceFor(grand, advancePct),
       extras: extras.map((e) => ({
         title: e.title,
         hours: e.estimated_hours,
         rate: receipt.rate,
         flat_fee: Boolean(e.flat_fee),
+        price_basis: e.price_basis || (e.flat_fee ? 'flat' : 'hours'),
+        price_book_label: e.price_book_label || '',
         basis: e.value_rationale || '',
         price: itemPrice(e),
       })),
@@ -636,7 +673,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     rate: receipt.rate,
     taxRate: workspace.taxRate,
     upiId: receipt.upiId || '',
-    advancePct: ADVANCE_PCT,
+    advancePct: advancePct,
   });
 
   const handleReceiptImage = async (receipt) => {
@@ -655,13 +692,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     }
   };
 
-  const handleCopyApproval = (receipt) => {
+  const handleCopyApproval = async (receipt) => {
     const { grand } = receiptTotals(receipt);
     const url = approvalUrlFor(receipt);
-    copyText(
+    await copyText(
       url,
       `Approval link copied for ${formatCurrency(grand, 'INR')} total. Paste it to your client when ready — I have not sent anything.`
     );
+    push({ role: 'bot', type: 'approvalLink', url });
+  };
+
+  const handleReceiptPdf = async (receipt) => {
+    try {
+      botSay(await downloadReceiptPdf(receiptDataFor(receipt)));
+    } catch {
+      botSay('PDF could not be created in this browser. The receipt image download still works.');
+    }
   };
 
   const handleDraftReply = (receipt) => {
@@ -679,7 +725,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const renderReceipt = (receipt) => {
     const { extras, extraTotal, taxAmt, grand } = receiptTotals(receipt);
-    const advanceAmount = advanceFor(grand, ADVANCE_PCT);
+    const advanceAmount = advanceFor(grand, advancePct);
     const qr = receipt.upiId
       ? buildUpiQrDataUrl(receipt.upiId, workspace.freelancerName, advanceAmount)
       : '';
@@ -747,10 +793,10 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               {taxAmt > 0 ? ` + ${formatCurrency(taxAmt, 'INR')} GST` : ''} = {formatCurrency(grand, 'INR')}.
             </p>
             <div className="flex justify-between gap-3 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-2">
-              <dt className="font-bold text-[#065F46]">Advance to start ({ADVANCE_PCT}%)</dt>
+              <dt className="font-bold text-[#065F46]">Advance to start ({advancePct}%)</dt>
               <dd className="font-mono font-extrabold text-[#065F46]">{formatCurrency(advanceAmount, 'INR')}</dd>
             </div>
-            <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, ADVANCE_PCT, 'INR')}. Work starts after client approves and advance is confirmed.</p>
+            <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, advancePct, 'INR')}. Work starts after client approves and advance is confirmed.</p>
           </dl>
           {qr ? (
             <div className="mt-3 flex items-center gap-3 rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-3">
@@ -780,6 +826,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             className="min-h-[44px] flex-1 px-3 rounded-xl bg-white border border-[#D8D5CC] hover:border-[#111315] text-[#111315] text-xs font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
           >
             Download receipt image
+          </button>
+          <button
+            type="button"
+            onClick={() => handleReceiptPdf(receipt)}
+            className="min-h-[44px] flex-1 px-3 rounded-xl bg-white border border-[#D8D5CC] hover:border-[#111315] text-[#111315] text-xs font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+          >
+            Download PDF
           </button>
           <button
             type="button"
@@ -867,6 +920,56 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               <div key={m.id} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
                 {m.type === 'receipt' ? (
                   <div className="w-full max-w-[92%]">{renderReceipt(m.receipt)}</div>
+                ) : m.type === 'saveProfile' ? (
+                  <div className="max-w-[92%] rounded-2xl rounded-bl-md bg-white border border-[#E5E3DC] px-3.5 py-3 text-[13px] leading-relaxed text-[#111315]">
+                    <p>{m.text}</p>
+                    <p className="text-[11px] text-[#5C636E] mt-1">
+                      {m.saveRate ? `Rate ${formatCurrency(m.saveRate, 'INR')}/hr` : ''}
+                      {m.saveRate && m.saveUpi ? ' · ' : ''}
+                      {m.saveUpi ? `UPI ${m.saveUpi}` : ''}
+                      {' '}— saved on this device only.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={m.saved}
+                      onClick={() => {
+                        onSaveProfile?.({
+                          ...(m.saveRate ? { hourlyRate: m.saveRate } : {}),
+                          ...(m.saveUpi ? { upiId: m.saveUpi } : {}),
+                        });
+                        setMessages((prev) =>
+                          prev.map((x) => (x.id === m.id ? { ...x, saved: true } : x))
+                        );
+                        botSay('Saved. Next time I will use your rate/UPI automatically — you can change them anytime in Settings.');
+                      }}
+                      className="mt-2.5 min-h-[44px] px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-50 text-white text-xs font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
+                    >
+                      {m.saved ? 'Saved' : 'Save for next time'}
+                    </button>
+                  </div>
+                ) : m.type === 'approvalLink' ? (
+                  <div className="w-full max-w-[92%] rounded-2xl rounded-bl-md bg-white border border-[#E5E3DC] px-3.5 py-3 text-[13px] text-[#111315]">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-[#5C636E]">
+                      Client approval link — exactly what your client gets
+                    </p>
+                    <div className="mt-2 flex gap-2">
+                      <input
+                        readOnly
+                        value={m.url}
+                        aria-label="Client approval link"
+                        onFocus={(e) => e.target.select()}
+                        className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-[#E5E3DC] bg-[#FAF9F6] px-3 text-xs font-mono"
+                      />
+                      <a
+                        href={m.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[44px] shrink-0 inline-flex items-center px-4 rounded-lg bg-[#111315] text-white text-xs font-bold"
+                      >
+                        Open
+                      </a>
+                    </div>
+                  </div>
                 ) : m.type === 'reply' ? (
                   <div className="max-w-[92%] rounded-2xl rounded-bl-md bg-white border border-[#E5E3DC] px-3.5 py-3 text-[13px] leading-relaxed text-[#111315]">
                     <p className="whitespace-pre-wrap">{m.text}</p>
@@ -972,7 +1075,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               onChange={(e) => setInput(e.target.value)}
               placeholder={listening ? "Listening… speak now" : "Type or speak your requirement…"}
               autoComplete="off"
-              className="flex-1 min-h-[48px] rounded-xl border border-[#D8D5CC] px-3.5 text-sm text-[#111315] placeholder:text-[#5C636E] focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30 focus:border-[#0F766E]"
+              className="flex-1 min-w-0 min-h-[48px] rounded-xl border border-[#D8D5CC] px-3.5 text-sm text-[#111315] placeholder:text-[#5C636E] focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30 focus:border-[#0F766E]"
             />
             <button
               type="button"

@@ -1,4 +1,5 @@
 import { applyCors, isRateLimited, callModel, parseModelJson } from './_provider.js';
+import { sanitizePriceBook, matchPriceBookEntry, priceBookPromptLines } from './_priceBook.js';
 
 export default async function handler(req, res) {
   applyCors(req, res);
@@ -116,7 +117,9 @@ Return ONLY valid JSON:
       currency = 'INR',
       originalDeal = 12000,
       clientName = 'Client',
+      priceBook: rawPriceBook = [],
     } = req.body || {};
+    const priceBook = sanitizePriceBook(rawPriceBook);
 
     const scopeText = typeof originalScope === 'string' ? originalScope : '';
     const chatText = typeof clientChat === 'string' ? clientChat : '';
@@ -149,7 +152,7 @@ CONTEXT:
 - Original Deal Amount: ${symbol}${originalDeal}
 - Freelancer Hourly Rate: ${symbol}${hourlyRate}/hr
 - Currency: ${currency} (${symbol})
-
+${priceBookPromptLines(priceBook, symbol)}
 ORIGINAL AGREED SCOPE:
 ---
 ${scopeText}
@@ -248,15 +251,23 @@ Return ONLY valid JSON matching this exact schema:
     const normalizedItems = parsed.items
       .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
       .map((item, idx) => {
-      const category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
+      let category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
         ? item.category
         : 'needs_clarification';
+      const bookEntry = matchPriceBookEntry(item.title, priceBook);
+      const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
+      const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
+      if (bookCovered) category = 'in_scope';
       const hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
-      // One price truth: suggested_price is ALWAYS hours × rate.
-      // Model-supplied prices drift (e.g. thumbnail 1h shown as ₹1,500);
-      // ignore them and recompute so every line math checks out.
+      // One price truth: price-book flat rate when the deliverable matches
+      // the freelancer's book; otherwise ALWAYS hours × rate. Model prices
+      // drift (e.g. thumbnail 1h shown as ₹1,500); ignore and recompute.
       const price =
-        category === 'in_scope' ? 0 : Math.round(hours * (Number(hourlyRate) || 0));
+        category === 'in_scope'
+          ? 0
+          : bookFlat
+            ? bookFlat.price
+            : Math.round(hours * (Number(hourlyRate) || 0));
       const valuePrice =
         category === 'in_scope'
           ? 0
@@ -278,6 +289,9 @@ Return ONLY valid JSON matching this exact schema:
             ? ''
             : String(item.value_rationale || 'Outcome-based flat deliverable fee'),
         included: category === 'out_of_scope' ? item.included !== false : Boolean(item.included),
+        flat_fee: Boolean(bookFlat),
+        price_basis: bookFlat || bookCovered ? 'price_book' : 'hours',
+        price_book_label: bookFlat?.label || bookCovered?.label || '',
       };
     });
 

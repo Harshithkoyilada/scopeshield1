@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
 import { buildUpiQrDataUrl } from '../utils/shareQuote';
+import { downloadReceiptPdf } from '../utils/receipt';
 import { computeTotals, priceMathLabel, addedScopeEquation, taxLabel } from '../utils/pricing';
 import {
   advanceFor, advanceLabel, gateKey, gateStatusLabel,
@@ -145,6 +146,36 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(approvalMessage)}`;
 
+  const handleDownloadPdf = async () => {
+    try {
+      const msg = await downloadReceiptPdf({
+        clientName: quoteData.clientName,
+        freelancerName: quoteData.freelancerName,
+        quoteNo,
+        date: approvedAt || new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
+        deal: originalDeal,
+        items: extras.map((e) => ({
+          title: e.title,
+          category: 'out_of_scope',
+          estimated_hours: e.hours,
+          suggested_price: e.price,
+          flat_fee: Boolean(e.flat_fee),
+          price_basis: e.price_basis,
+          price_book_label: e.price_book_label,
+          included: true,
+        })),
+        rate: extras[0]?.rate || 0,
+        taxRate,
+        upiId: quoteData.paymentInfo || '',
+        currency,
+        advancePct,
+      });
+      onToast?.(msg);
+    } catch {
+      onToast?.('PDF could not be created in this browser. Print is still available.');
+    }
+  };
+
   const handleCopyConfirmation = async () => {
     try {
       await navigator.clipboard.writeText(approvalMessage);
@@ -155,7 +186,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   };
 
   return (
-    <div className="max-w-xl mx-auto py-6 px-4 space-y-4">
+    <div className="max-w-xl mx-auto py-6 px-3 sm:px-4 space-y-4 overflow-x-clip">
       {onExit && (
         <button
           onClick={onExit}
@@ -170,7 +201,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
           ref={paperRef}
           onPointerMove={handlePaperMove}
           onPointerLeave={handlePaperLeave}
-          className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-6 sm:p-8 space-y-6"
+          className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-4 sm:p-8 space-y-6"
         >
           <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#E5E3DC]">
             <div>
@@ -297,7 +328,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
           )}
 
           {qrUrl && (
-            <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 flex items-center gap-4">
+            <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 flex flex-wrap items-center gap-4">
               <img
                 src={qrUrl}
                 alt="UPI QR"
@@ -431,13 +462,20 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 no-print">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  className="min-h-[48px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold py-3 px-3 transition cursor-pointer"
+                >
+                  Download PDF
+                </button>
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold py-3 px-3 transition"
+                  className="min-h-[48px] rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] text-xs font-semibold py-3 px-3 transition cursor-pointer"
                 >
-                  Download Signed PDF
+                  Print
                 </button>
                 <a
                   href={whatsappUrl}

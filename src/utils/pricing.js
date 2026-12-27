@@ -19,6 +19,9 @@ export function priceMathLabel(item, rate, currency = 'INR') {
   }
   const hours = Number(item.estimated_hours ?? item.hours) || 0;
   const r = Number(item.rate ?? rate) || 0;
+  if (item.price_basis === 'price_book') {
+    return `Flat fee — your price book ${formatCurrency(itemPrice(item), currency)}`;
+  }
   if (item.flat_fee || hours <= 0 || r <= 0) {
     return `Flat fee ${formatCurrency(itemPrice(item), currency)}`;
   }

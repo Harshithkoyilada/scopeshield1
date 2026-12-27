@@ -4,15 +4,19 @@ import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl } from './utils
 import ClientApprovalView from './components/ClientApprovalView';
 import LandingHero from './components/LandingHero';
 import ChatBubble from './components/ChatBubble';
+import SettingsPanel from './components/SettingsPanel';
+import {
+  loadProfile, saveProfile, clearProfile, loadPriceBook, savePriceBook, resetPriceBook,
+} from './utils/profile';
 import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './utils/pricing';
 import {
   loadMemory, saveMemory, recordAudit, deleteClient, listClientSummaries, setMemoryAuditStatus,
 } from './utils/scopeMemory';
 import {
-  ADVANCE_PCT, advanceFor, advanceLabel, gateKey, gateStatusLabel,
+  advanceFor, advanceLabel, gateKey, gateStatusLabel,
   loadGateStore, saveGateStore, getGateEntry, setGateStatus,
 } from './utils/advance';
-import { downloadReceiptImage, shareReceiptWhatsApp } from './utils/receipt';
+import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from './utils/receipt';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -251,13 +255,19 @@ export default function App() {
   const [hoveredId, setHoveredId] = useState(null);
   const [scopeExpanded, setScopeExpanded] = useState(false);
 
+  const [profile, setProfile] = useState(loadProfile);
+  const [priceBook, setPriceBook] = useState(loadPriceBook);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [approvalUrl, setApprovalUrl] = useState('');
+  const advancePct = profile.advancePct ?? 50;
+
   const [form, setForm] = useState(() => ({
     quoteNo: PRESETS.video.quoteNo,
     projectTitle: PRESETS.video.projectTitle,
-    freelancerName: PRESETS.video.freelancerName,
+    freelancerName: profile.displayName || PRESETS.video.freelancerName,
     clientName: PRESETS.video.clientName,
     originalDeal: PRESETS.video.originalDeal,
-    hourlyRate: PRESETS.video.hourlyRate,
+    hourlyRate: profile.hourlyRate || PRESETS.video.hourlyRate,
     currency: PRESETS.video.currency,
     originalScope: PRESETS.video.originalScope,
     clientChat: PRESETS.video.clientChat,
@@ -272,8 +282,8 @@ export default function App() {
   const [isAutoFixing, setIsAutoFixing] = useState(false);
   const [autoFixBadge, setAutoFixBadge] = useState('');
 
-  const [taxRate, setTaxRate] = useState(0);
-  const [paymentInfo, setPaymentInfo] = useState('');
+  const [taxRate, setTaxRate] = useState(() => profile.taxRate || 0);
+  const [paymentInfo, setPaymentInfo] = useState(() => profile.upiId || '');
 
   // Multimodal media inputs: Screenshot + Voice Note / Mic Recording
   const [screenshotName, setScreenshotName] = useState('');
@@ -356,7 +366,7 @@ export default function App() {
     return evaluateReplyLive(customReplyText, grandFormatted);
   }, [replyEdited, customReplyText, grandFormatted, replyAudit, autoFixBadge]);
 
-  const advanceAmount = advanceFor(grandTotal, ADVANCE_PCT);
+  const advanceAmount = advanceFor(grandTotal, advancePct);
   const currentGateKey = gateKey({ quoteNo: form.quoteNo, clientName: form.clientName, total: grandTotal });
   const gateEntry = getGateEntry(gateStore, currentGateKey);
   const qrUrl = useMemo(() => {
@@ -446,10 +456,10 @@ export default function App() {
     setForm({
       quoteNo: p.quoteNo,
       projectTitle: p.projectTitle,
-      freelancerName: p.freelancerName,
+      freelancerName: profile.displayName || p.freelancerName,
       clientName: p.clientName,
       originalDeal: p.originalDeal,
-      hourlyRate: p.hourlyRate,
+      hourlyRate: profile.hourlyRate || p.hourlyRate,
       currency: p.currency,
       originalScope: p.originalScope,
       clientChat: p.clientChat,
@@ -716,6 +726,7 @@ export default function App() {
         currency: form.currency,
         originalDeal: form.originalDeal,
         clientName: form.clientName,
+        priceBook,
       });
 
       if (!res.ok) {
@@ -822,13 +833,15 @@ export default function App() {
     pricingMode,
     taxRate,
     paymentInfo,
-    advancePct: ADVANCE_PCT,
+    advancePct: advancePct,
     advanceAmount,
     extras: extras.map((e) => ({
       title: e.title,
       hours: e.estimated_hours,
       rate: form.hourlyRate,
       flat_fee: Boolean(e.flat_fee),
+      price_basis: e.price_basis || (e.flat_fee ? 'flat' : 'hours'),
+      price_book_label: e.price_book_label || '',
       basis: e.value_rationale || '',
       price: getActivePrice(e),
     })),
@@ -836,6 +849,7 @@ export default function App() {
 
   const handleCopyShareLink = async () => {
     const url = encodeQuoteToUrl(buildSharePayload());
+    setApprovalUrl(url);
     saveCurrentToHistory();
     try {
       await navigator.clipboard.writeText(url);
@@ -848,6 +862,54 @@ export default function App() {
   const handlePrintPdf = () => {
     saveCurrentToHistory();
     window.print();
+  };
+
+  const handleDownloadPdf = async () => {
+    saveCurrentToHistory();
+    try {
+      showToast(await downloadReceiptPdf(workspaceReceiptData()));
+    } catch {
+      showToast('PDF could not be created in this browser. Print is still available.');
+    }
+  };
+
+  // Settings: profile defaults apply to workspace on save; explicit
+  // workspace/chat values typed afterwards override them again.
+  const applyProfileDefaults = (nextProfile) => {
+    setTaxRate(nextProfile.taxRate || 0);
+    if (nextProfile.upiId) setPaymentInfo(nextProfile.upiId);
+    setForm((f) => ({
+      ...f,
+      freelancerName: nextProfile.displayName || f.freelancerName,
+      hourlyRate: nextProfile.hourlyRate || f.hourlyRate,
+    }));
+  };
+  const handleSaveSettings = (nextProfile, nextPriceBook) => {
+    const savedProfile = saveProfile(nextProfile);
+    const savedBook = savePriceBook(nextPriceBook);
+    setProfile(savedProfile);
+    setPriceBook(savedBook);
+    applyProfileDefaults(savedProfile);
+    setSettingsOpen(false);
+    showToast('Settings saved on this device');
+  };
+  const handleResetProfile = () => {
+    const cleared = clearProfile();
+    setProfile(cleared);
+    setTaxRate(0);
+    showToast('Profile reset on this device');
+    return cleared;
+  };
+  const handleResetPriceBook = () => {
+    setPriceBook(resetPriceBook());
+    showToast('Seed price book restored');
+  };
+  const handleSaveProfileFromChat = (partial) => {
+    const next = saveProfile({ ...profile, ...partial });
+    setProfile(next);
+    applyProfileDefaults(next);
+    showToast('Rate/UPI saved for next time');
+    return next;
   };
 
   const handleCopyReply = async () => {
@@ -871,7 +933,7 @@ export default function App() {
     taxRate,
     upiId: paymentInfo,
     currency: form.currency,
-    advancePct: ADVANCE_PCT,
+    advancePct: advancePct,
   });
 
   const handleReceiptImage = async () => {
@@ -979,7 +1041,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col">
       {/* Minimal Editorial Header */}
       <header className="sticky top-0 z-30 bg-[#F7F6F2]/92 backdrop-blur-md border-b border-[#E5E3DC] no-print">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             <div className="w-7 h-7 rounded-lg bg-[#111315] text-[#F7F6F2] flex items-center justify-center font-serif-display text-lg leading-none">
               S
@@ -1017,7 +1079,7 @@ export default function App() {
                 <button
                   key={curr}
                   onClick={() => handleCurrencyChange(curr)}
-                  className={`px-2 py-1 rounded-md transition ${
+                  className={`min-h-[44px] px-2.5 rounded-md transition cursor-pointer ${
                     form.currency === curr ? 'bg-[#111315] text-white' : 'text-[#5C636E]'
                   }`}
                 >
@@ -1026,8 +1088,14 @@ export default function App() {
               ))}
             </div>
             <button
+              onClick={() => setSettingsOpen(true)}
+              className="min-h-[44px] px-3 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315] transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+            >
+              Settings
+            </button>
+            <button
               onClick={() => setHistoryOpen(true)}
-              className="px-2.5 py-1.5 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315] transition"
+              className="min-h-[44px] px-3 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315] transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
             >
               History
               {history.length > 0 && (
@@ -1082,7 +1150,7 @@ export default function App() {
       <LandingHero onTryChat={() => setChatOpen(true)} />
 
       {/* Main Split-Screen Workspace */}
-      <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5 scroll-mt-20">
+      <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 scroll-mt-20 overflow-x-clip">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT PANE: Interactive Redline Client Chat (5 cols) */}
           <section
@@ -1533,11 +1601,11 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <div className="inline-flex items-center gap-1 bg-white border border-[#E5E3DC] rounded-lg px-2 py-1">
                     <span className="text-[#5C636E] font-medium">GST</span>
-                    {[0, 5, 18].map((pct) => (
+                    {[...new Set([0, 5, 18, taxRate])].sort((a, b) => a - b).map((pct) => (
                       <button
                         key={pct}
                         onClick={() => setTaxRate(pct)}
-                        className={`px-1.5 py-0.5 rounded font-mono text-[11px] transition ${
+                        className={`min-h-[44px] px-2.5 rounded font-mono text-[11px] transition cursor-pointer ${
                           taxRate === pct ? 'bg-[#111315] text-white' : 'text-[#5C636E]'
                         }`}
                       >
@@ -1549,7 +1617,7 @@ export default function App() {
                     value={paymentInfo}
                     onChange={(e) => setPaymentInfo(e.target.value)}
                     placeholder="Your UPI ID (for QR)"
-                    className="w-28 sm:w-32 bg-white border border-[#E5E3DC] rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-[#111315]"
+                    className="w-36 sm:w-44 min-h-[44px] bg-white border border-[#E5E3DC] rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-[#111315]"
                   />
                 </div>
               )}
@@ -1562,7 +1630,7 @@ export default function App() {
                   ref={paperRef}
                   onPointerMove={handlePaperMove}
                   onPointerLeave={handlePaperLeave}
-                  className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-6 sm:p-8 space-y-6"
+                  className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-4 sm:p-8 space-y-6"
                 >
                   <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#E5E3DC]">
                     <div>
@@ -1587,8 +1655,8 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
+                  <div className="overflow-x-auto -mx-2 px-2">
+                    <table className="w-full min-w-[520px] text-left border-collapse">
                       <thead>
                         <tr className="bg-[#111315] text-[#F7F6F2] text-[11px] uppercase tracking-wider">
                           <th className="py-2.5 px-3 rounded-l-lg font-semibold">Deliverable</th>
@@ -1713,11 +1781,11 @@ export default function App() {
                       </div>
                       <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-2.5 py-2 space-y-0.5">
                         <div className="flex justify-between font-bold text-[#065F46]">
-                          <span>Advance to start ({ADVANCE_PCT}%)</span>
+                          <span>Advance to start ({advancePct}%)</span>
                           <span className="font-mono">{formatCurrency(advanceAmount, form.currency)}</span>
                         </div>
                         <div className="text-[11px] text-[#047857]">
-                          {advanceLabel(grandTotal, ADVANCE_PCT, form.currency)}
+                          {advanceLabel(grandTotal, advancePct, form.currency)}
                         </div>
                       </div>
                     </div>
@@ -1729,7 +1797,7 @@ export default function App() {
                   ref={paperRef}
                   onPointerMove={handlePaperMove}
                   onPointerLeave={handlePaperLeave}
-                  className="paper-3d flip-paper rounded-2xl bg-white border border-[#E5E3DC] p-6 sm:p-8 space-y-5"
+                  className="paper-3d flip-paper rounded-2xl bg-white border border-[#E5E3DC] p-4 sm:p-8 space-y-5"
                 >
                   <div
                     className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
@@ -1869,7 +1937,7 @@ export default function App() {
                   ))}
                 </ol>
                 <p className="text-[11px] text-[#5C636E]">
-                  Advance {formatCurrency(advanceAmount, form.currency)} ({advanceLabel(grandTotal, ADVANCE_PCT, form.currency)}).
+                  Advance {formatCurrency(advanceAmount, form.currency)} ({advanceLabel(grandTotal, advancePct, form.currency)}).
                   Manual confirmation — ScopeShield doesn't verify UPI payments yet.
                 </p>
                 <div className="flex flex-wrap gap-2">
@@ -1896,10 +1964,16 @@ export default function App() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 no-print">
                 <button
-                  onClick={handlePrintPdf}
-                  className="rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white font-semibold text-xs py-3 px-4 transition"
+                  onClick={handleDownloadPdf}
+                  className="min-h-[48px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white font-semibold text-xs py-3 px-4 transition cursor-pointer"
                 >
-                  Download / Print PDF
+                  Download PDF
+                </button>
+                <button
+                  onClick={handlePrintPdf}
+                  className="min-h-[48px] rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition cursor-pointer"
+                >
+                  Print
                 </button>
                 <button
                   onClick={handleCopyShareLink}
@@ -1921,11 +1995,35 @@ export default function App() {
                 </button>
                 <button
                   onClick={handleReceiptWhatsApp}
-                  className="rounded-xl bg-[#128C4A] hover:bg-[#0E733D] text-white font-semibold text-xs py-3 px-4 transition"
+                  className="min-h-[48px] rounded-xl bg-[#128C4A] hover:bg-[#0E733D] text-white font-semibold text-xs py-3 px-4 transition cursor-pointer"
                 >
                   Share on WhatsApp
                 </button>
               </div>
+              {approvalUrl && (
+                <div className="rounded-xl bg-white border border-[#E5E3DC] p-3 space-y-2 no-print">
+                  <label htmlFor="approval-url" className="text-[11px] font-bold uppercase tracking-wider text-[#5C636E]">
+                    Client approval link — exactly what your client gets
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="approval-url"
+                      readOnly
+                      value={approvalUrl}
+                      onFocus={(e) => e.target.select()}
+                      className="flex-1 min-w-0 min-h-[44px] rounded-lg border border-[#E5E3DC] bg-[#FAF9F6] px-3 text-xs font-mono"
+                    />
+                    <a
+                      href={approvalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[44px] shrink-0 inline-flex items-center px-4 rounded-lg bg-[#111315] text-white text-xs font-bold"
+                    >
+                      Open
+                    </a>
+                  </div>
+                </div>
+              )}
               </>
             )}
           </section>
@@ -2017,6 +2115,9 @@ export default function App() {
           taxRate,
           pricingMode,
           scopeMemory,
+          profile,
+          priceBook,
+          advancePct,
           gateStatus: gateEntry.status,
           items,
           deal: form.originalDeal,
@@ -2026,7 +2127,19 @@ export default function App() {
         }}
         onAuditSync={handleChatAuditSync}
         onUpiChange={setPaymentInfo}
+        onSaveProfile={handleSaveProfileFromChat}
       />
+
+      {settingsOpen && (
+        <SettingsPanel
+          profile={profile}
+          priceBook={priceBook}
+          onSave={handleSaveSettings}
+          onResetProfile={handleResetProfile}
+          onResetPriceBook={handleResetPriceBook}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       {historyOpen && (
         <div

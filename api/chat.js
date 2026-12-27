@@ -1,4 +1,5 @@
 import { applyCors, isRateLimited, callModel, parseModelJson } from './_provider.js';
+import { sanitizePriceBook, priceBookPromptLines } from './_priceBook.js';
 
 // Conversational copilot endpoint. The old chat was a rule-based intake
 // form: every message restarted slot-filling and repeated its questions.
@@ -64,13 +65,27 @@ function sanitizeState(raw) {
       estimated_hours: Math.max(0, Number(i.estimated_hours) || 0),
       suggested_price: Math.max(0, Number(i.suggested_price) || 0),
       included: Boolean(i.included),
+      flat_fee: Boolean(i.flat_fee),
+      price_basis: cleanString(i.price_basis, 30),
+      price_book_label: cleanString(i.price_book_label, 80),
       client_quote: cleanString(i.client_quote, 300),
     }));
   const totals =
     s.totals && typeof s.totals === 'object' && !Array.isArray(s.totals) ? s.totals : {};
   const mem = s.memory && typeof s.memory === 'object' && !Array.isArray(s.memory) ? s.memory : null;
   const adv = s.advance && typeof s.advance === 'object' && !Array.isArray(s.advance) ? s.advance : null;
+  const prof = s.profile && typeof s.profile === 'object' && !Array.isArray(s.profile) ? s.profile : null;
   return {
+    priceBook: sanitizePriceBook(s.priceBook),
+    profile: prof
+      ? {
+          displayName: cleanString(prof.displayName, 80),
+          hourlyRate: cleanNumber(prof.hourlyRate, 1000000),
+          upiId: cleanUpi(prof.upiId),
+          taxRate: Math.min(100, Math.max(0, Number(prof.taxRate) || 0)),
+          advancePct: Math.min(100, Math.max(0, Number(prof.advancePct ?? 50) || 0)),
+        }
+      : null,
     memory: mem
       ? {
           clientName: cleanString(mem.clientName, 80),
@@ -157,7 +172,9 @@ export default async function handler(req, res) {
   const prompt = `You are ScopeShield AI, a copilot for Indian freelancers who lose money to scope creep (client asks extra work free). You chat in the user's language mix: simple English, Hinglish welcome. Short, direct, warm replies. No AI slop words (delve, leverage, synergy, seamlessly).
 
 CURRENT STATE (AUTHORITATIVE known facts, extracted deterministically by the app — NEVER ask for rate, UPI, deal, or scope that is present here; if a field is here, the freelancer already gave it):
-- Rate and UPI are NEVER blockers for a receipt: missing rate defaults to ₹1,000/hr (state the assumption), missing UPI just means no QR yet ("Add UPI ID anytime to show QR"). Never ask for UPI or rate when the freelancer is asking a question or waiting for a receipt.
+- Rate and UPI are NEVER blockers for a receipt: missing rate defaults to the saved profile rate in state.profile.hourlyRate, else ₹1,000/hr (state the assumption), missing UPI just means no QR yet ("Add UPI ID anytime to show QR"). Never ask for UPI or rate when the freelancer is asking a question or waiting for a receipt.
+- PRICE BOOK: state.priceBook holds the freelancer's flat deliverable rates. When explaining a price with price_basis "price_book", say it is the flat fee from their price book (quote price_book_label + amount exactly). Percent entries are rush guidance only.
+${priceBookPromptLines(state.priceBook)}
 ${JSON.stringify(state, null, 1)}
 
 CONVERSATION SO FAR:

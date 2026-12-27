@@ -88,7 +88,7 @@ async function loadImage(src) {
 }
 
 // Render at 2x so the PNG stays sharp inside WhatsApp.
-export async function renderReceiptPngBlob(data = {}) {
+export async function renderReceiptCanvas(data = {}) {
   const m = receiptModel(data);
   const cur = m.currency;
   const W = 720;
@@ -246,21 +246,95 @@ export async function renderReceiptPngBlob(data = {}) {
   ctx.fillStyle = '#5C636E';
   ctx.fillText('Approved scope only — extra work is priced before it starts.', PAD, y);
 
+  return canvas;
+}
+
+export async function renderReceiptPngBlob(data = {}) {
+  const canvas = await renderReceiptCanvas(data);
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not render receipt image'))), 'image/png');
   });
 }
 
-export async function downloadReceiptImage(data = {}) {
-  const blob = await renderReceiptPngBlob(data);
+// Minimal valid single-page PDF embedding a JPEG (DCTDecode) — no deps.
+// Pure helper so tests can verify header/xref/structure without a browser.
+export function buildPdfFromJpegBytes(jpegBytes, imageWidth, imageHeight) {
+  const bytes = jpegBytes instanceof Uint8Array ? jpegBytes : new Uint8Array(jpegBytes || []);
+  const w = Math.max(1, Math.round(Number(imageWidth) || 1));
+  const h = Math.max(1, Math.round(Number(imageHeight) || 1));
+  const pageW = 540;
+  const pageH = Math.round((pageW * h) / w);
+  const enc = new TextEncoder();
+  const chunks = [];
+  const offsets = [0];
+  let length = 0;
+  const push = (chunk) => {
+    const b = typeof chunk === 'string' ? enc.encode(chunk) : chunk;
+    chunks.push(b);
+    length += b.length;
+  };
+  const obj = (num, body) => {
+    offsets[num] = length;
+    push(`${num} 0 obj\n`);
+    if (typeof body === 'function') body();
+    else push(body);
+    push('\nendobj\n');
+  };
+  push('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+  obj(1, '<< /Type /Catalog /Pages 2 0 R >>');
+  obj(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
+  obj(3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>`);
+  const content = `q ${pageW} 0 0 ${pageH} 0 0 cm /Im0 Do Q`;
+  obj(4, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  obj(5, () => {
+    push(`<< /Type /XObject /Subtype /Image /Width ${w} /Height ${h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${bytes.length} >>\nstream\n`);
+    push(bytes);
+    push('\nendstream');
+  });
+  const xrefAt = length;
+  push('xref\n0 6\n0000000000 65535 f \n');
+  for (let i = 1; i <= 5; i += 1) {
+    push(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  }
+  push(`trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`);
+  const out = new Uint8Array(length);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.length; }
+  return out;
+}
+
+function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `scopeshield-receipt-${receiptModel(data).quoteNo}.png`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+export function receiptPdfFilename(data = {}) {
+  const ref = String(receiptModel(data).quoteNo || 'receipt').replace(/[^a-zA-Z0-9_-]/g, '-');
+  return `scopeshield-receipt-${ref}.pdf`;
+}
+
+// Real PDF file download (not the print dialog): receipt canvas -> JPEG ->
+// embedded in a minimal PDF. Print stays available as a secondary action.
+export async function downloadReceiptPdf(data = {}) {
+  const canvas = await renderReceiptCanvas(data);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+  const base64 = dataUrl.split(',')[1] || '';
+  const binary = atob(base64);
+  const jpegBytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  const pdfBytes = buildPdfFromJpegBytes(jpegBytes, canvas.width, canvas.height);
+  triggerDownload(new Blob([pdfBytes], { type: 'application/pdf' }), receiptPdfFilename(data));
+  return 'PDF downloaded — check your downloads folder.';
+}
+
+export async function downloadReceiptImage(data = {}) {
+  const blob = await renderReceiptPngBlob(data);
+  triggerDownload(blob, `scopeshield-receipt-${receiptModel(data).quoteNo}.png`);
   return 'Receipt image downloaded. Attach it in WhatsApp when you are ready.';
 }
 
