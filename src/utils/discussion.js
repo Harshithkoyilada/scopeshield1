@@ -128,3 +128,43 @@ export function updateLatestReceiptMessage(messages = [], receipt) {
 
 export const FRESH_GREETING =
   'Fresh discussion started — previous numbers are archived separately and will not be added here. Tell me the new deal and what the client asked for.';
+
+// Restored session messages can contain volunteered historical lines from
+// older builds. Strip them on restore (unless the preceding user message
+// explicitly asked for history) and neutralise old welcome-back amounts,
+// so a fresh discussion never re-shows yesterday's calculations.
+const HISTORICAL_SENTENCE =
+  /\b(historical \(separate|scope memory|extra work priced so far|extra asks priced|pattern:|last receipt|last time you priced|this month for)\b/i;
+
+export function sanitizeRestoredChatMessages(messages = []) {
+  const out = [];
+  let prevUserHistorical = false;
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      prevUserHistorical = isHistoricalAsk(m.text);
+      out.push(m);
+      continue;
+    }
+    if (typeof m.text !== 'string' || !m.text.trim()) { out.push(m); continue; }
+    let text = m.text;
+    if (/^welcome back\b/i.test(text) && /\b(last receipt|last time|₹|advance still pending)\b/i.test(text)) {
+      const name = text.match(/^welcome back,\s*([^.!]+)[.!]/i)?.[1]?.trim();
+      text = `${name ? `Welcome back, ${name}.` : 'Welcome back.'} Tell me your deal and what the client asked for — I'll price the extra work.`;
+      out.push({ ...m, text });
+      continue;
+    }
+    if (!prevUserHistorical && HISTORICAL_SENTENCE.test(text)) {
+      text = text
+        .split(/(?<=[.?!])\s+/)
+        .filter((sentence) => !HISTORICAL_SENTENCE.test(sentence))
+        .join(' ')
+        .trim();
+      if (!text) continue;
+      out.push({ ...m, text });
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}

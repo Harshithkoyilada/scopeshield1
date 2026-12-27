@@ -293,13 +293,13 @@ export function fallbackAnswer(text, state = {}) {
   return null;
 }
 
-// Recovery Proof lines. Honest wording: priced ≠ collected. Advance is
-// pending until the freelancer confirms; confirmed only when gate says so.
+// Recovery Proof lines — CURRENT DISCUSSION ONLY. Historical/client/month
+// totals are deliberately not accepted here: they may be shown only after
+// an explicit history/memory ask (deterministic historical intent) or in
+// the workspace Scope Memory section, never volunteered on a receipt or
+// in a chat audit message. Honest wording: priced != collected.
 export function recoveryProof({
-  clientName = '',
   extraThisReceipt = 0,
-  monthExtraPriced = null,
-  clientExtraPriced = null,
   advanceAmount = 0,
   advancePct = 50,
   gateStatus = 'awaiting_approval',
@@ -310,18 +310,6 @@ export function recoveryProof({
       `This discussion: without ScopeShield this ${inr(extraThisReceipt)} extra work usually goes free. With it: priced on this receipt only.`
     );
   }
-  // Historical totals are labelled separate and NEVER summed into the
-  // current receipt total/advance above.
-  if (clientExtraPriced != null && clientExtraPriced > 0) {
-    lines.push(
-      `Historical (separate, not added to this receipt): ${clientName || 'this client'} ${inr(clientExtraPriced)} extra work priced so far on this device.`
-    );
-  }
-  if (monthExtraPriced != null && monthExtraPriced > 0) {
-    lines.push(
-      `Historical (separate, not added to this receipt): this month for ${clientName || 'this client'} ${inr(monthExtraPriced)} extra work priced.`
-    );
-  }
   if (advanceAmount > 0) {
     lines.push(
       gateStatus === 'advance_confirmed'
@@ -330,6 +318,13 @@ export function recoveryProof({
     );
   }
   return lines;
+}
+
+// Bot text after a chat audit: current-discussion proof only. Any
+// historical fields a caller passes are ignored by construction.
+export function auditProofMessage(args = {}) {
+  const proof = recoveryProof(args);
+  return proof.length ? `Recovery proof — this discussion: ${proof.join(' ')}` : '';
 }
 
 // Client pattern from Scope Memory summary. No invented pattern when

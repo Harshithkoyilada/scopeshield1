@@ -16,7 +16,7 @@ import {
   wantsHinglish, hinglishDraft, englishDraft, parsePriceEditIntent,
   priceEditConfirmation, isCaptionsAddRequest, isCaptionsRemoveRequest,
   captionsItem, rememberClientContext, recallClientContext, fallbackAnswer,
-  recoveryProof, deterministicIntent, receiptSnapshot,
+  recoveryProof, auditProofMessage, deterministicIntent, receiptSnapshot,
   dedupeAuditItems,
 } from '../utils/judgeProof';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
@@ -25,6 +25,7 @@ import {
   createDiscussionId, isNewDiscussionRequest, isHistoricalAsk, discussionLabel,
   freshDiscussionState, archiveDiscussion, isSameDiscussion,
   markReceiptMessagesArchived, updateLatestReceiptMessage, FRESH_GREETING,
+  sanitizeRestoredChatMessages,
 } from '../utils/discussion';
 
 const DISMISS_KEY = 'scopeshield_chat_dismissed';
@@ -307,16 +308,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     try {
       const saved = JSON.parse(sessionStorage.getItem('scopeshield_chat_messages') || '[]');
       if (Array.isArray(saved) && saved.length) {
-        messagesRef.current = saved;
-        setMessages(saved);
-        const lastReceiptMsg = [...saved].reverse().find((m) => m.type === 'receipt' && m.receipt);
+        // Strip volunteered historical lines / old welcome amounts saved
+        // by older builds so they never reappear in a fresh discussion.
+        const cleaned = sanitizeRestoredChatMessages(saved);
+        messagesRef.current = cleaned;
+        setMessages(cleaned);
+        try { sessionStorage.setItem('scopeshield_chat_messages', JSON.stringify(cleaned)); } catch { /* ignore */ }
+        const lastReceiptMsg = [...cleaned].reverse().find((m) => m.type === 'receipt' && m.receipt);
         if (lastReceiptMsg) {
           latestReceiptRef.current = lastReceiptMsg.receipt;
           setLatestReceipt(lastReceiptMsg.receipt);
           setHasReceipt(true);
         }
         welcomeShownRef.current = true;
-        if (saved.some((m) => m.role === 'user')) setShowChips(false);
+        if (cleaned.some((m) => m.role === 'user')) setShowChips(false);
       }
     } catch { /* ignore */ }
     // Seed registry with loaded workspace client (incl. demo Rohan) so
@@ -452,7 +457,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             : 'Receipt ready. Add UPI ID anytime to show QR (e.g. yourname@okhdfcbank).'
         );
       }
-      const memorySummary = onAuditSync?.({
+      onAuditSync?.({
         auditId: receipt.auditId,
         deal: d.deal,
         rate: d.rate,
@@ -475,12 +480,12 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         // Current-discussion recovery proof only. Historical Scope Memory
         // totals are NOT brought in unless the user explicitly asks.
         const totalsNow = receiptTotals(receipt);
-        const proof = recoveryProof({
-          clientName: receipt.clientName, extraThisReceipt: totalsNow.extraTotal,
+        const proofMessage = auditProofMessage({
+          extraThisReceipt: totalsNow.extraTotal,
           advanceAmount: advanceFor(totalsNow.grand, advancePct), advancePct,
           gateStatus: workspace.gateStatus,
         });
-        if (proof.length) botSay(`Recovery proof: ${proof.join(' ')}`);
+        if (proofMessage) botSay(proofMessage);
       }
       // Onboarding: offer once per session to save rate/UPI as profile
       // defaults, only when no profile rate/UPI is saved yet.
@@ -1225,7 +1230,6 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               // Current-discussion recovery proof only; historical totals
               // appear only when the user explicitly asks for history.
               const proof = recoveryProof({
-                clientName: receipt.clientName,
                 extraThisReceipt: extraTotal,
                 advanceAmount,
                 advancePct,
@@ -1306,7 +1310,8 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
           className="chat-pop fixed z-40 right-3 left-3 bottom-24 sm:left-auto sm:right-5 sm:bottom-24 sm:w-[380px] max-h-[min(620px,calc(100dvh-7.5rem))] flex flex-col rounded-3xl bg-[#F7F6F2] border border-[#E5E3DC] shadow-[0_30px_60px_-20px_rgba(17,19,21,0.45)] overflow-hidden"
           style={{ marginBottom: 'env(safe-area-inset-bottom)' }}
         >
-          <div className="flex items-center gap-3 bg-[#111315] text-white px-4 py-3 shrink-0">
+          <div className="bg-[#111315] text-white shrink-0">
+           <div className="flex items-center gap-3 px-4 pt-3 pb-2">
             <span className="w-9 h-9 rounded-xl bg-[#0F766E] flex items-center justify-center font-serif-display text-lg leading-none" aria-hidden="true">
               S
             </span>
@@ -1351,19 +1356,26 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             >
               <IconClose />
             </button>
-          </div>
-
-          <div className="flex items-center gap-2 bg-white border-b border-[#E5E3DC] px-3.5 py-2 shrink-0">
-            <span className="flex-1 min-w-0 truncate rounded-full bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-1.5 text-[11px] font-bold text-[#065F46]">
+           </div>
+           {/* Discussion chip + New discussion: always in the header,
+               mobile included — never conditional on receipt/messages. */}
+           <div className="flex items-center gap-2 px-3.5 pb-3">
+            <span
+              aria-label="Current discussion"
+              className="flex-1 min-w-0 truncate rounded-full bg-white/10 border border-white/20 px-3 py-2 text-[11px] font-bold text-emerald-200"
+            >
               {discussionLabel({ receipt: latestReceipt, draft })}
             </span>
             <button
               type="button"
               onClick={handleNewDiscussion}
-              className="min-h-[44px] shrink-0 rounded-full bg-[#111315] text-white px-3.5 text-[11px] font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+              aria-label="New discussion"
+              className="min-h-[44px] shrink-0 inline-flex items-center gap-1.5 rounded-full bg-emerald-400 text-[#111315] px-3.5 text-[11px] font-extrabold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/60"
             >
+              <span aria-hidden="true" className="text-sm leading-none">+</span>
               New discussion
             </button>
+           </div>
           </div>
 
           <div

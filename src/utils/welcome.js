@@ -65,18 +65,11 @@ export function buildWelcome({ dismissed, profile, scopeMemory, historyCount } =
   const returning = isReturningUser({ profile, scopeMemory, historyCount });
   let greeting = NEW_GREETING;
   if (returning) {
-    const latest = latestMemoryAudit(scopeMemory);
+    // Neutral only: never volunteer old client/receipt/advance amounts.
+    // Historical numbers appear only on an explicit history/memory ask.
     const name = String(profile?.displayName || '').trim().split(/\s+/)[0];
     const hello = name ? `Welcome back, ${name}.` : 'Welcome back.';
-    if (latest?.total > 0) {
-      const pending =
-        latest.status === 'awaiting_approval' || latest.status === 'advance_pending';
-      greeting =
-        `${hello} Last receipt${latest.clientName ? ` for ${latest.clientName}` : ''} was ${inr(latest.total)}` +
-        `${pending ? ', advance still pending' : ''}. New client ask? Tell me the deal and what they want.`;
-    } else {
-      greeting = `${hello} Tell me your deal and what the client asked for — I'll price the extra work.`;
-    }
+    greeting = `${hello} Tell me your deal and what the client asked for — I'll price the extra work.`;
   }
   return {
     returning,
