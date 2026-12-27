@@ -97,11 +97,22 @@ function sanitizeState(raw) {
     scope: cleanString(s.scope, 2000),
     clientAsk: cleanString(s.clientAsk, 4000),
     items,
-    totals: {
-      extraTotal: Math.max(0, Number(totals.extraTotal) || 0),
-      taxAmt: Math.max(0, Number(totals.taxAmt) || 0),
-      grand: Math.max(0, Number(totals.grand) || 0),
-    },
+    totals: (() => {
+      const extraTotal = Math.max(0, Number(totals.extraTotal) || 0);
+      const grand = Math.max(0, Number(totals.grand) || 0);
+      const rushFee25 = Math.round(extraTotal * 0.25);
+      const rushFee30 = Math.round(extraTotal * 0.3);
+      return {
+        extraTotal,
+        taxAmt: Math.max(0, Number(totals.taxAmt) || 0),
+        grand,
+        // Precomputed so the model quotes exact math instead of calculating.
+        rushFee25,
+        rushNewTotal25: grand + rushFee25,
+        rushFee30,
+        rushNewTotal30: grand + rushFee30,
+      };
+    })(),
   };
 }
 
@@ -158,7 +169,7 @@ ${userMessage}
 USER_MESSAGE>>>
 
 DECIDE what the freelancer wants:
-- QUESTION about current state (e.g. "what is the client asking for now?", "why is thumbnail ₹1,500?", "reels by today itself, is it possible?"): action "none", ANSWER from state. Summarize client asks from items/clientAsk. For deadline/rush you MUST include rush-fee math: 25-30% of the added-scope amount (state.totals.extraTotal when items exist; if no items yet, estimate added scope from the client ask at state.rate or ₹1,000/hr and label it an estimate), e.g. "Rush fee suggestion: 25% of ₹5,000 added scope = ₹1,250, new total ₹X". Judge feasibility from item hours. Never reply with intake questions to a question, and never end a deadline answer by asking for UPI/rate.
+- QUESTION about current state (e.g. "what is the client asking for now?", "why is thumbnail ₹1,500?", "reels by today itself, is it possible?"): action "none", ANSWER from state. Summarize client asks from items/clientAsk. For deadline/rush you MUST quote the PRECOMPUTED numbers in state.totals exactly (rushFee25, rushNewTotal25, rushFee30, rushNewTotal30) — never calculate totals yourself. Example wording: "Rush fee suggestion: 25% of ₹4,500 added scope = ₹1,125, new total ₹17,625" using the precomputed values for the actual state. If extraTotal is 0 (no items yet), estimate added scope from the client ask at state.rate or ₹1,000/hr and label it an estimate. Judge feasibility from item hours. Never reply with intake questions to a question, and never end a deadline answer by asking for UPI/rate.
 - NEW REQUIREMENT (deal/scope/client ask described): extract fields; action "audit" if deal, scope (deliverables, not just money) and clientAsk are all known from state+message — do not ask anything else first. If exactly one of deal/scope/clientAsk is missing, action "none" and ask ONLY that one thing. Rate/UPI missing never blocks audit.
 - PRICE EDIT ("make thumbnail 1000", "reduce extra reel to 2500"): action "update_price", priceEdit with the item title as in state and newPrice. Reply confirming old -> new and that total updates.
 - FIELD UPDATE ("my UPI is x@okhdfcbank", "my rate is 1500/hr", "deal is 12k"): action "set_field", fields with the value. If it completes a pending audit (deal/scope/ask now all known and no receipt yet), use action "audit" instead.
