@@ -103,6 +103,17 @@ function sanitizeReply(reply, state) {
     return true;
   });
   out = kept.join(' ').trim();
+  // Rush math is deterministic: replace any model-written rush sentence with
+  // precomputed numbers (model once added fee to added scope, not total).
+  const t = state?.totals || {};
+  if (/rush/i.test(out) && t.extraTotal > 0 && t.grand > 0) {
+    const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+    const exact = `Rush fee suggestion: 25% of ${inr(t.extraTotal)} added scope = ${inr(t.rushFee25)}, new total ${inr(t.rushNewTotal25)} (30% = ${inr(t.rushFee30)}, new total ${inr(t.rushNewTotal30)}).`;
+    const parts = out.split(/(?<=[.?!])\s+/).filter(Boolean);
+    const idx = parts.findIndex((x) => /rush/i.test(x) && /(fee|total|₹)/i.test(x));
+    if (idx >= 0) parts[idx] = exact; else parts.push(exact);
+    out = parts.join(' ').trim();
+  }
   // Never return empty because the whole reply was template filler.
   if (!out) out = 'Tell me the deal and what the client asked for, and I will price the extra work.';
   return out;
