@@ -1,6 +1,28 @@
 import { applyCors, isRateLimited, callModel, parseModelJson } from './_provider.js';
 import { sanitizePriceBook, matchPriceBookEntry, priceBookPromptLines } from './_priceBook.js';
 
+
+// Unit-deal pricing: "20000 for 5 posts" + "2 extra posts" must price
+// posts at the deal unit rate, never a price-book reel fee.
+function unitDealPricing(scopeText, chatText, deal) {
+  const dealAmt = Number(deal) || 0;
+  if (dealAmt <= 0) return null;
+  for (const unit of ['posts','reels','videos','pages','designs','logos','thumbnails','shorts']) {
+    const scopeMatch = String(scopeText).match(new RegExp(`(\\d+)\\s+${unit}\\b`, 'i'));
+    const askMatch = String(chatText).match(new RegExp(`(\\d+)\\s+(?:extra\\s+|more\\s+|additional\\s+)?${unit}\\b`, 'i'));
+    if (scopeMatch && askMatch) {
+      const scopeCount = Number(scopeMatch[1]);
+      const extraCount = Number(askMatch[1]);
+      if (scopeCount > 0 && extraCount > 0) {
+        const unitPrice = Math.round(dealAmt / scopeCount);
+        return { unit, scopeCount, extraCount, unitPrice, total: unitPrice * extraCount,
+          label: `Deal unit rate: ₹${dealAmt.toLocaleString('en-IN')} ÷ ${scopeCount} ${unit} = ₹${unitPrice.toLocaleString('en-IN')}/${unit.replace(/s$/, '')}` };
+      }
+    }
+  }
+  return null;
+}
+
 export default async function handler(req, res) {
   applyCors(req, res);
 
@@ -171,7 +193,7 @@ RULES:
    - "out_of_scope": clearly new deliverables, extra assets, or extra work beyond original scope (estimate realistic hours, suggested_price = Math.round(estimated_hours * ${hourlyRate}), value_price = realistic flat value-based fee reflecting business outcome/revenue/urgency typically 1.35x to 2x hourly, value_rationale = 4-8 word business outcome anchor, included: true).
    - "needs_clarification": ONLY genuinely ambiguous requests or undefined terms (provide both suggested_price and value_price + value_rationale; included: false so freelancer decides). A deadline alone ("tomorrow", "by tonight") does NOT make a clear new deliverable needs_clarification — the deliverable stays "out_of_scope" included: true; add a separate rush item only if rush delivery itself is an explicit extra ask.
 3. The client message may be Hinglish (Roman Hindi): "ek" = one, "kal tak" = by tomorrow, "bana do" = make it, "bhi" = also, "fix kar do" = fix it, "client bola" = client said. Classify the underlying asks (e.g. extra reel + thumbnail + spelling fix as separate items).
-4. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
+4. Posts are posts: extra posts in a posts deal are titled as posts, never reels. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
 5. Draft 3 concise, natural, non-robotic WhatsApp/email replies ("friendly", "firm", "agency") that:
    - Acknowledge any in-scope fixes happily at no charge.
    - Present the out-of-scope extras with {{EXTRA_TOTAL}} and {{GRAND_TOTAL}} placeholders cleanly without sounding defensive.
@@ -248,6 +270,7 @@ Return ONLY valid JSON matching this exact schema:
       throw new Error('Malformed JSON from model');
     }
 
+    const unitDeal = unitDealPricing(scopeText, chatText, originalDeal);
     const seenIds = new Set();
     const normalizedItems = parsed.items
       .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
@@ -255,7 +278,8 @@ Return ONLY valid JSON matching this exact schema:
       let category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
         ? item.category
         : 'needs_clarification';
-      const bookEntry = matchPriceBookEntry(item.title, priceBook);
+      const itemUnitMatch = unitDeal && new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''} ${chatText}`);
+      const bookEntry = itemUnitMatch ? null : matchPriceBookEntry(item.title, priceBook);
       const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
       const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
       if (bookCovered) category = 'in_scope';
@@ -273,6 +297,7 @@ Return ONLY valid JSON matching this exact schema:
       // needs_clarification/excluded (live bug: receipt lines priced but
       // added scope ₹0).
       if (bookFlat && category !== 'in_scope') category = 'out_of_scope';
+      if (itemUnitMatch) category = 'out_of_scope';
       const hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
       // One price truth: price-book flat rate when the deliverable matches
       // the freelancer's book; otherwise ALWAYS hours × rate. Model prices
@@ -280,9 +305,11 @@ Return ONLY valid JSON matching this exact schema:
       const price =
         category === 'in_scope'
           ? 0
-          : bookFlat
-            ? bookFlat.price
-            : Math.round(hours * (Number(hourlyRate) || 0));
+          : itemUnitMatch
+            ? unitDeal.total
+            : bookFlat
+              ? bookFlat.price
+              : Math.round(hours * (Number(hourlyRate) || 0));
       const valuePrice =
         category === 'in_scope'
           ? 0
@@ -293,7 +320,7 @@ Return ONLY valid JSON matching this exact schema:
       return {
         id: itemId,
         category,
-        title: String(item.title || 'Requested Change'),
+        title: itemUnitMatch ? `${unitDeal.extraCount} extra ${unitDeal.unit}` : String(item.title || 'Requested Change'),
         client_quote: String(item.client_quote || ''),
         reason: String(item.reason || ''),
         estimated_hours: hours,
@@ -307,9 +334,9 @@ Return ONLY valid JSON matching this exact schema:
         // (model included:false ignored); needs_clarification stays
         // excluded until freelancer toggles it on; in-scope is free.
         included: category === 'out_of_scope',
-        flat_fee: Boolean(bookFlat),
-        price_basis: bookFlat || bookCovered ? 'price_book' : 'hours',
-        price_book_label: bookFlat?.label || bookCovered?.label || '',
+        flat_fee: Boolean(bookFlat || itemUnitMatch),
+        price_basis: itemUnitMatch ? 'deal_unit' : bookFlat || bookCovered ? 'price_book' : 'hours',
+        price_book_label: itemUnitMatch ? unitDeal.label : bookFlat?.label || bookCovered?.label || '',
       };
     });
 

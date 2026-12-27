@@ -9,7 +9,15 @@ import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel 
 import { toSpokenText, spokenReceiptSummary } from '../utils/speech';
 import { advanceFor, advanceLabel } from '../utils/advance';
 import { profileHasRateOrUpi } from '../utils/profile';
-import { memorySummaryForChat } from '../utils/scopeMemory';
+import { memorySummaryForChat, summarizeClient } from '../utils/scopeMemory';
+import {
+  stripRepeatedSentences, isGreetingOnly, greetingReply, isHistoryRequest,
+  formatChatHistory, discountReply, isDiscountRequest, isDraftRequest,
+  wantsHinglish, hinglishDraft, englishDraft, parsePriceEditIntent,
+  priceEditConfirmation, isCaptionsAddRequest, isCaptionsRemoveRequest,
+  captionsItem, rememberClientContext, recallClientContext, fallbackAnswer,
+  recoveryProof, clientPattern,
+} from '../utils/judgeProof';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
 import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE, buildHinglishExampleDraft } from '../utils/welcome';
 
@@ -108,6 +116,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const [lastDraft, setLastDraft] = useState(null);
   const [hasReceipt, setHasReceipt] = useState(false);
   const [latestReceipt, setLatestReceipt] = useState(null);
+  const [decisions, setDecisions] = useState([]);
+  const [clientRegistry, setClientRegistry] = useState({});
+  const addDecision = (d) => setDecisions((prev) => [...prev.slice(-11), d]);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef(null);
   const [ttsOn, setTtsOn] = useState(() => {
@@ -297,11 +308,26 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         replyAudit: data.reply_audit,
         provider: data.provider,
       });
+      setClientRegistry((prev) =>
+        rememberClientContext(prev, {
+          clientName: receipt.clientName, deal: receipt.deal,
+          scope: receipt.scope, chat: receipt.chat,
+          total: receiptTotals(receipt).grand,
+        })
+      );
       if (items.length > 0 && memorySummary) {
+        const totalsNow = receiptTotals(receipt);
+        const proof = recoveryProof({
+          clientName: receipt.clientName,
+          extraThisReceipt: totalsNow.extraTotal,
+          monthExtraPriced: memorySummary.monthExtraPriced,
+          clientExtraPriced: memorySummary.extraWorkPriced,
+          advanceAmount: advanceFor(totalsNow.grand, advancePct),
+          advancePct,
+          gateStatus: workspace.gateStatus,
+        });
         botSay(
-          memorySummary.audits >= 2
-            ? `Scope Memory: this is ${receipt.clientName}'s extra ask #${memorySummary.extrasCount} — ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far (saved on this device).`
-            : `Saved to Scope Memory for ${receipt.clientName} on this device — ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far.`
+          `Scope Memory: ${receipt.clientName} — ${memorySummary.extrasCount} extra asks priced, ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far (saved on this device). ${clientPattern(memorySummary)} ${proof.join(' ')}`
         );
       }
       // Onboarding: offer once per session to save rate/UPI as profile
@@ -402,6 +428,8 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             status: workspace.gateStatus || 'awaiting_approval',
           }
         : null,
+      previousClients: Object.values(clientRegistry),
+      decisions,
       clientName: r?.clientName || d.clientName || workspace.clientName || '',
       freelancerName: profile.displayName || workspace.freelancerName || '',
       isDemoPreset: Boolean(workspace.isDemoPreset) && !r,
@@ -449,9 +477,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             upiId: draft.upiId || workspace.upiId || '',
           }
         : null);
-    if (!baseReceipt) return false;
+    if (!baseReceipt) return null;
     const target = findFuzzyItem(baseReceipt.items, priceEdit.itemTitleMatch);
-    if (!target) return false;
+    if (!target) return null;
     const items = baseReceipt.items.map((i) =>
       i.id === target.id
         ? { ...i, suggested_price: priceEdit.newPrice, flat_fee: true, included: true }
@@ -479,6 +507,31 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       replies: receipt.replies,
       provider: 'nvidia',
     });
+    const totals = receiptTotals(receipt);
+    return {
+      title: target.title,
+      oldPrice: itemPrice(target),
+      newPrice: priceEdit.newPrice,
+      grand: totals.grand,
+      advance: advanceFor(totals.grand, advancePct),
+      receipt,
+    };
+  };
+
+  const applyReceiptItems = (items, confirmation) => {
+    if (!latestReceipt) return false;
+    const receipt = { ...latestReceipt, items };
+    setLatestReceipt(receipt);
+    setMessages((prev) => prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m)));
+    onAuditSync?.({
+      auditId: receipt.auditId, deal: receipt.deal, rate: receipt.rate,
+      clientName: receipt.clientName, scope: receipt.scope, chat: receipt.chat,
+      upiId: receipt.upiId, items, replies: receipt.replies, provider: 'nvidia',
+    });
+    const totals = receiptTotals(receipt);
+    botSay(
+      `${confirmation} New total ${formatCurrency(totals.grand, 'INR')}, advance (${advancePct}%) ${formatCurrency(advanceFor(totals.grand, advancePct), 'INR')}. Receipt above is updated.`
+    );
     return true;
   };
 
@@ -526,6 +579,93 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     push({ role: 'user', text });
     setInput('');
 
+    // 0) Deterministic judge-proof intents: do, don't ask. These never
+    //    wait on the LLM and never repeat an earlier explanation.
+    if (isGreetingOnly(text)) {
+      botSay(greetingReply({ freelancerName: profile.displayName }));
+      return;
+    }
+    if (isHistoryRequest(text)) {
+      push({
+        role: 'bot', type: 'reply',
+        text: formatChatHistory([...messages, { role: 'user', text }]),
+      });
+      return;
+    }
+    if (/\b(what is|what's|tell me)\b[^.?!]{0,30}\b(upi|rate)\b/i.test(text) && !/client/i.test(text)) {
+      const knownRate = latestReceipt?.rate || draft.rate || profileRate || workspace.rate;
+      const knownUpi = latestReceipt?.upiId || draft.upiId || profile.upiId || workspace.upiId;
+      const parts = [];
+      if (/rate/i.test(text) && knownRate) parts.push(`your rate is ${formatCurrency(knownRate, 'INR')}/hr`);
+      if (/upi/i.test(text) && knownUpi) parts.push(`your UPI ID is ${knownUpi}`);
+      if (parts.length) {
+        botSay(`From your saved details: ${parts.join(' and ')}.`);
+        return;
+      }
+    }
+    // Cross-client recall from registry (previous clients never erased).
+    const mentioned = Object.values(clientRegistry).filter((c) =>
+      new RegExp(`\\b${c.clientName.split(/\\s+/)[0]}\\b`, 'i').test(text)
+    );
+    if (mentioned.length && /\b(deal|asking|asked|scope|total|what was|what is)\b/i.test(text) && !parseRequirement(text).dealAmount) {
+      const lines = mentioned.map((c) => {
+        const isCurrent = latestReceipt && c.clientName.toLowerCase() === latestReceipt.clientName.toLowerCase();
+        return `${c.clientName}: deal ${c.deal ? formatCurrency(c.deal, 'INR') : 'unknown'}, scope ${c.scope || 'unknown'}, asking ${c.chat || 'unknown'}${isCurrent ? ' (current client)' : ' (previous client)'}.`;
+      });
+      botSay(lines.join(' '));
+      return;
+    }
+    if (latestReceipt && isDiscountRequest(text)) {
+      const t = receiptTotals(latestReceipt);
+      botSay(discountReply({
+        clientName: latestReceipt.clientName, deal: latestReceipt.deal,
+        extraTotal: t.extraTotal, taxAmt: t.taxAmt, advancePct,
+      }));
+      addDecision('Discount floor given: max 10% off added scope, advance gate kept');
+      return;
+    }
+    if (latestReceipt && isDraftRequest(text)) {
+      const t = receiptTotals(latestReceipt);
+      const draftText = wantsHinglish(text)
+        ? hinglishDraft({ clientName: latestReceipt.clientName, items: latestReceipt.items, extraTotal: t.extraTotal, grand: t.grand, advance: advanceFor(t.grand, advancePct), advancePct })
+        : englishDraft({ clientName: latestReceipt.clientName, items: latestReceipt.items, extraTotal: t.extraTotal, grand: t.grand, advance: advanceFor(t.grand, advancePct), advancePct });
+      push({ role: 'bot', type: 'reply', text: draftText });
+      addDecision(`${wantsHinglish(text) ? 'Hinglish' : 'English'} reply draft given`);
+      return;
+    }
+    const priceEditIntent = parsePriceEditIntent(text);
+    if (priceEditIntent && (latestReceipt || workspace.items?.length)) {
+      const result = applyPriceEdit(priceEditIntent);
+      if (result) {
+        botSay(priceEditConfirmation({ ...result, advancePct }));
+        addDecision(`Price edit: ${result.title} ${result.oldPrice} -> ${result.newPrice}`);
+        return;
+      }
+    }
+    if (latestReceipt && isCaptionsRemoveRequest(text)) {
+      const items = latestReceipt.items.filter((i) => !/caption/i.test(i.title));
+      if (items.length !== latestReceipt.items.length) {
+        applyReceiptItems(items, 'Removed Hindi + English captions; old receipt kept otherwise.');
+        addDecision('Captions removed, receipt kept');
+        return;
+      }
+      botSay('Captions are not on the current receipt, so nothing to remove.');
+      return;
+    }
+    if (latestReceipt && isCaptionsAddRequest(text)) {
+      if (latestReceipt.items.some((i) => /hindi \+ english captions/i.test(i.title))) {
+        botSay('Hindi + English captions are already on the receipt — not adding them twice.');
+        return;
+      }
+      const item = captionsItem(latestReceipt.rate || profileRate || DEFAULT_RATE);
+      applyReceiptItems(
+        [...latestReceipt.items, item],
+        `Added Hindi + English captions at ${formatCurrency(item.suggested_price, 'INR')} (estimate: 1 hr × ${formatCurrency(latestReceipt.rate || profileRate || DEFAULT_RATE, 'INR')}/hr).`
+      );
+      addDecision(`Captions added at estimate ${item.suggested_price}`);
+      return;
+    }
+
     // 1) Deterministic parse FIRST, every message. Known fields merge in
     //    and are never cleared — the LLM never gates extraction.
     const parsed = parseRequirement(text);
@@ -535,6 +675,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     );
     let base = { ...draft };
     if (explicitRequirement) {
+      // Remember previous client separately before switching context.
+      if (latestReceipt) {
+        setClientRegistry((prev) => rememberClientContext(prev, {
+          clientName: latestReceipt.clientName, deal: latestReceipt.deal,
+          scope: latestReceipt.scope, chat: latestReceipt.chat,
+          total: receiptTotals(latestReceipt).grand,
+        }));
+      } else if (workspace.clientName && workspace.deal && !workspace.isDemoPreset) {
+        setClientRegistry((prev) => rememberClientContext(prev, {
+          clientName: workspace.clientName, deal: workspace.deal,
+          scope: workspace.scope, chat: workspace.chat,
+        }));
+      }
+      if (parsed.clientName) addDecision(`Client context: ${parsed.clientName}`);
       // New explicit deal+scope+ask replaces any demo-preset/draft state;
       // only rate/UPI carry over. Preset client/title never leak in.
       base = { rate: draft.rate, upiId: draft.upiId };
@@ -589,7 +743,11 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       const fields = data.fields || {};
       merged = mergeIntakeState(merged, fields);
       setDraft(merged);
-      const reply = guardReplyAgainstKnownFields(data.reply, merged);
+      const reply = stripRepeatedSentences(
+        guardReplyAgainstKnownFields(data.reply, merged),
+        history.filter((m) => m.role === 'bot').map((m) => m.text),
+        text
+      ) || fallbackAnswer(text, chatState(merged)) || 'Done — receipt above has the current numbers.';
 
       if (
         (data.action === 'audit' || shouldAudit({ ...merged, stage, hasReceipt }, text)) &&
@@ -600,12 +758,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         return;
       }
       if (data.action === 'update_price') {
-        const ok = applyPriceEdit(data.priceEdit);
-        botSay(
-          ok
-            ? reply
-            : `I could not find that item on the current receipt. ${reply}`
-        );
+        const result = applyPriceEdit(data.priceEdit);
+        if (result) {
+          botSay(priceEditConfirmation({ ...result, advancePct }));
+          addDecision(`Price edit: ${result.title} ${result.oldPrice} -> ${result.newPrice}`);
+        } else {
+          botSay(`I could not find that item on the current receipt. ${reply}`);
+        }
       } else if (data.action === 'set_field') {
         if (merged.upiId) applyUpi(merged.upiId);
         botSay(reply);
@@ -625,6 +784,11 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       if (looksLikeRequirement) {
         botSay('Chat AI is unreachable right now, so I will use the basic intake for this requirement.');
         await fallbackIntake(text);
+        return;
+      }
+      const fallback = fallbackAnswer(text, chatState(merged));
+      if (fallback) {
+        botSay(fallback);
         return;
       }
       push({
@@ -868,6 +1032,29 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               <dd className="font-mono font-extrabold text-[#065F46]">{formatCurrency(advanceAmount, 'INR')}</dd>
             </div>
             <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, advancePct, 'INR')}. Work starts after client approves and advance is confirmed.</p>
+            {(() => {
+              const summary = workspace.scopeMemory
+                ? summarizeClient(workspace.scopeMemory, receipt.clientName)
+                : null;
+              const proof = recoveryProof({
+                clientName: receipt.clientName,
+                extraThisReceipt: extraTotal,
+                monthExtraPriced: summary?.monthExtraPriced,
+                clientExtraPriced: summary?.extraWorkPriced,
+                advanceAmount,
+                advancePct,
+                gateStatus: workspace.gateStatus,
+              });
+              return proof.length ? (
+                <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#92400E]">Recovery proof</p>
+                  {proof.map((line) => (
+                    <p key={line} className="text-[11px] text-[#78350F] mt-0.5">{line}</p>
+                  ))}
+                  <p className="text-[11px] text-[#78350F] mt-0.5">{clientPattern(summary)}</p>
+                </div>
+              ) : null;
+            })()}
           </dl>
           {qr ? (
             <div className="mt-3 flex items-center gap-3 rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-3">

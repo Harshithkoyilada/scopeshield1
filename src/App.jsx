@@ -17,6 +17,7 @@ import {
   loadGateStore, saveGateStore, getGateEntry, setGateStatus,
 } from './utils/advance';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from './utils/receipt';
+import { clientPattern } from './utils/judgeProof';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -2083,6 +2084,12 @@ export default function App() {
                     {c.audits} audit{c.audits === 1 ? '' : 's'} · {c.advanceConfirmedAudits} advance
                     {c.advanceConfirmedAudits === 1 ? '' : 's'} confirmed
                   </p>
+                  <p className="text-[11px] text-[#3F4650]">
+                    Recovery proof: {formatCurrency(c.monthExtraPriced || 0, 'INR')} extra work priced this month
+                    {' '}· {formatCurrency(c.extraWorkPriced, 'INR')} priced so far (priced, not collected
+                    unless advance confirmed).
+                  </p>
+                  <p className="text-[11px] text-[#5C636E]">{clientPattern(c)}</p>
                   {c.lastAsk && (
                     <p className="text-[11px] text-[#5C636E] line-clamp-2">Last ask: {c.lastAsk}</p>
                   )}

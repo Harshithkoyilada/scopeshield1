@@ -19,6 +19,12 @@ export function priceMathLabel(item, rate, currency = 'INR') {
   }
   const hours = Number(item.estimated_hours ?? item.hours) || 0;
   const r = Number(item.rate ?? rate) || 0;
+  if (item.price_basis === 'deal_unit') {
+    return item.price_book_label || `Deal unit rate ${formatCurrency(itemPrice(item), currency)}`;
+  }
+  if (item.price_basis === 'estimate') {
+    return `Estimate: ${hours || 1} hr × ${formatCurrency(r, currency)}/hr = ${formatCurrency(itemPrice(item), currency)}`;
+  }
   if (item.price_basis === 'price_book') {
     return `Flat fee — your price book ${formatCurrency(itemPrice(item), currency)}`;
   }

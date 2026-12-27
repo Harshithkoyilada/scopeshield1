@@ -99,13 +99,29 @@ export function summarizeClient(memory, clientName) {
   if (!client || client.audits.length === 0) return null;
   const audits = [...client.audits].sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
   const latest = audits[audits.length - 1];
+  const now = new Date();
+  const inThisMonth = (a) => {
+    const d = new Date(a.date);
+    return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
+  };
   return {
     key,
     name: client.name,
     audits: audits.length,
     extrasCount: audits.reduce((sum, a) => sum + extraAskCount(a), 0),
     extraWorkPriced: audits.reduce((sum, a) => sum + a.addedScope, 0),
+    monthExtraPriced: audits.filter(inThisMonth).reduce((sum, a) => sum + a.addedScope, 0),
+    freeCount: audits.reduce(
+      (sum, a) => sum + a.items.filter((i) => i.category === 'in_scope').length,
+      0
+    ),
+    rushCount: audits.filter((a) =>
+      /rush|urgent|tonight|same[- ]day/i.test(
+        `${a.lastAsk} ${a.items.map((i) => i.title).join(' ')}`
+      )
+    ).length,
     advanceConfirmedAudits: audits.filter((a) => a.status === 'advance_confirmed').length,
+    lastDeal: latest.deal,
     lastAsk: latest.lastAsk || latest.items.map((i) => i.title).join(', '),
     lastDate: latest.date,
     sampleAudits: audits.filter((a) => a.sample).length,
@@ -122,6 +138,9 @@ export function memorySummaryForChat(memory, clientName) {
     audits: s.audits,
     extrasCount: s.extrasCount,
     extraWorkPriced: s.extraWorkPriced,
+    monthExtraPriced: s.monthExtraPriced,
+    freeCount: s.freeCount,
+    rushCount: s.rushCount,
     advanceConfirmedAudits: s.advanceConfirmedAudits,
     lastAsk: s.lastAsk.slice(0, 300),
     lastDate: s.lastDate,
@@ -183,4 +202,9 @@ export function listClientSummaries(memory) {
     .map((c) => summarizeClient(valid, c.name))
     .filter(Boolean)
     .sort((a, b) => Date.parse(b.lastDate) - Date.parse(a.lastDate));
+}
+
+// Extra work priced in the current calendar month across all clients.
+export function monthExtraPricedTotal(memory) {
+  return listClientSummaries(memory).reduce((sum, c) => sum + (c.monthExtraPriced || 0), 0);
 }

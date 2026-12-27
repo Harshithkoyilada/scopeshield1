@@ -74,7 +74,7 @@ const ECHO_PATTERNS = [
   /^you (asked|said|mentioned)\b[^.?!]*[.?!]?$/i,
   /^your question is\b[^.?!]*[.?!]?$/i,
 ];
-function sanitizeReply(reply, state) {
+function sanitizeReply(reply, state, previousAssistantTexts = [], userMessage = '') {
   let out = String(reply || '').trim();
   // Greeting / filler openers, wherever the template puts them at the start.
   out = out.replace(/^(namaste|hello|hi|hey|sure|of course|great question)[!.]\s+/i, '');
@@ -93,7 +93,24 @@ function sanitizeReply(reply, state) {
   // repeated greetings, and exact duplicate sentences within the reply.
   const sentences = out.split(/(?<=[.?!])\s+/).map((x) => x.trim()).filter(Boolean);
   const seen = new Set();
+  const previousSentences = new Set();
+  for (const prev of previousAssistantTexts) {
+    for (const sentence of String(prev).split(/(?<=[.?!])\s+/)) {
+      previousSentences.add(sentence.toLowerCase().replace(/[^a-z0-9₹]+/gi, ' ').trim());
+    }
+  }
+  const userWords = new Set(
+    String(userMessage).toLowerCase().replace(/[^a-z0-9₹]+/gi, ' ').split(/\s+/).filter((w) => w.length > 3)
+  );
+  const identityAsk = /who are you|what are you|rate yourself|good at|capabilit/i.test(userMessage);
   const kept = sentences.filter((sentence) => {
+    // Template-hijack guard: a sentence already given verbatim in an
+    // earlier reply is stripped unless the user is asking that topic.
+    const norm = sentence.toLowerCase().replace(/[^a-z0-9₹]+/gi, ' ').trim();
+    if (!identityAsk && previousSentences.has(norm)) {
+      const words = norm.split(/\s+/).filter((w) => w.length > 3);
+      if (!words.some((w) => userWords.has(w))) return false;
+    }
     if (ECHO_PATTERNS.some((re) => re.test(sentence))) return false;
     if (STOCK_CLOSING_PATTERNS.some((re) => re.test(sentence))) return false;
     if (/^(namaste|hello|hi|hey)[!.]$/i.test(sentence)) return false;
@@ -157,6 +174,9 @@ function sanitizeState(raw) {
           audits: Math.max(0, Number(mem.audits) || 0),
           extrasCount: Math.max(0, Number(mem.extrasCount) || 0),
           extraWorkPriced: Math.max(0, Number(mem.extraWorkPriced) || 0),
+          monthExtraPriced: Math.max(0, Number(mem.monthExtraPriced) || 0),
+          freeCount: Math.max(0, Number(mem.freeCount) || 0),
+          rushCount: Math.max(0, Number(mem.rushCount) || 0),
           advanceConfirmedAudits: Math.max(0, Number(mem.advanceConfirmedAudits) || 0),
           lastAsk: cleanString(mem.lastAsk, 300),
           lastDate: cleanString(mem.lastDate, 40),
@@ -170,6 +190,21 @@ function sanitizeState(raw) {
           status: cleanString(adv.status, 40),
         }
       : null,
+    previousClients: (Array.isArray(s.previousClients) ? s.previousClients : [])
+      .filter((c) => c && typeof c === 'object' && !Array.isArray(c))
+      .slice(0, 10)
+      .map((c) => ({
+        clientName: cleanString(c.clientName, 80),
+        deal: cleanNumber(c.deal, 100000000),
+        scope: cleanString(c.scope, 500),
+        chat: cleanString(c.chat, 500),
+        total: cleanNumber(c.total, 100000000),
+      }))
+      .filter((c) => c.clientName),
+    decisions: (Array.isArray(s.decisions) ? s.decisions : [])
+      .map((d) => cleanString(d, 160))
+      .filter(Boolean)
+      .slice(-12),
     clientName: cleanString(s.clientName, 80),
     freelancerName: cleanString(s.freelancerName || prof?.displayName, 80),
     isDemoPreset: Boolean(s.isDemoPreset),
@@ -203,6 +238,43 @@ function sanitizeState(raw) {
     })(),
   };
 }
+
+
+// Structured CONTEXT PACK: bounded, sanitized facts the assistant needs
+// so it answers from context instead of repeating/re-asking. UPI is
+// presence-only here; the full ID never enters the prompt.
+function buildContextPack(state, messages) {
+  const lines = [
+    'PRODUCT: ScopeShield prices extra client work beyond agreed scope for Indian freelancers. It shows a receipt with visible math + UPI QR, drafts a polite reply, creates a client approval link, tracks a manual advance gate, and remembers per-client Scope Memory on this device.',
+    'LIMITS: cannot edit videos/design/code, cannot send messages to clients, cannot verify UPI payments (freelancer confirms manually), screenshot/voice-note reading needs a Gemini key (browser mic/TTS work without it). Approval is a demo confirmation, not a legal signature.',
+    'PRICING RULES: one price per item; price-book flat fee when matched, else hours x rate; covered revision fixes are free; added scope = sum of included lines; GST on added scope only; advance % of updated total; rush fee is % of added scope, new total = receipt total + rush fee; discount floor max 10% off added scope, advance gate stays; posts priced as posts (deal unit rate), never silently as reels.',
+    `FREELANCER: name=${state.freelancerName || state.profile?.displayName || '(not set)'}, rate=${state.rate || state.profile?.hourlyRate || 'default 1000'}/hr, UPI saved=${state.upi || state.profile?.upiId ? 'yes' : 'no'}, GST=${state.profile?.taxRate ?? 0}%, advance=${state.profile?.advancePct ?? 50}%.`,
+    `PRICE BOOK: ${sanitizePriceBook(state.priceBook).slice(0, 15).map((e) => e.kind === 'flat' ? `${e.label}=₹${e.price}` : e.kind === 'covered' ? `${e.label}=free` : `${e.label}=+${e.percent}%`).join('; ') || '(empty)'}`,
+    `CURRENT CLIENT: ${state.clientName || '(none)'}${state.isDemoPreset ? ' [DEMO PRESET sample, not a real saved client]' : ''}, deal=${state.deal || '(unknown)'}, scope=${(state.scope || '(unknown)').slice(0, 300)}, ask=${(state.clientAsk || '(none)').slice(0, 300)}.`,
+    `ITEMS: ${state.items.slice(0, 12).map((i) => `${i.title} [${i.category}] ₹${i.suggested_price}${i.included ? '' : ' excluded'}`).join('; ') || '(none yet)'}`,
+    `TOTALS: added=₹${state.totals.extraTotal}, tax=₹${state.totals.taxAmt}, total=₹${state.totals.grand}, rush25 fee=₹${state.totals.rushFee25} new total=₹${state.totals.rushNewTotal25}.`,
+    state.advance ? `ADVANCE: ${state.advance.pct}% = ₹${state.advance.amount}, status=${state.advance.status} (pending is NOT collected).` : 'ADVANCE: none yet.',
+    state.memory
+      ? `SCOPE MEMORY (${state.memory.clientName}): ${state.memory.audits} audits, ${state.memory.extrasCount} extra asks priced, ₹${state.memory.extraWorkPriced} extra work priced (NOT cash received), ${state.memory.freeCount} covered free, ${state.memory.rushCount} rush asks, ${state.memory.advanceConfirmedAudits} advances confirmed.`
+      : 'SCOPE MEMORY: no saved history for current client yet.',
+    state.previousClients.length
+      ? `PREVIOUS CLIENTS (recall only, do not mix with current): ${state.previousClients.map((c) => `${c.clientName} deal=₹${c.deal || '?'} scope=${c.scope.slice(0, 120)} ask=${c.chat.slice(0, 120)}`).join(' | ')}`
+      : 'PREVIOUS CLIENTS: none in this conversation.',
+    state.decisions.length
+      ? `DECISIONS ALREADY MADE (do not repeat/re-ask): ${state.decisions.join('; ')}`
+      : 'DECISIONS ALREADY MADE: none yet.',
+    `CONVERSATION: ${messages.length} prior messages; answer the latest intent only.`,
+  ];
+  return lines.join('\n').slice(0, 6000);
+}
+
+const FEW_SHOT = `GOOD ANSWER EXAMPLES (style only, use real state numbers):
+- Identity: "I am ScopeShield AI, your copilot for scope creep. I price extra asks and show receipts with math; I cannot edit reels or verify UPI payments."
+- Discount: "Floor is 10% off added scope only: ₹3,000 -> ₹2,700, total ₹14,700, keep 50% advance ₹7,350. Ready reply: ..." (always GIVE the strategy + draft, never ask permission to draft)
+- Hinglish draft: "Hi Rohan, agreed scope ke alawa extra kaam ka charge ₹3,000 hoga. Total ₹15,000, advance ₹7,500 bhej dijiye, main start kar dunga." (produce the draft immediately in Roman Hinglish)
+- Rush: "Same-day is possible with a rush fee: 25% of ₹3,000 added scope = ₹750, new total ₹15,750."
+- Unknown: "I don't have that saved yet — tell me the deal amount and I will price it." (say unknown plainly, ask one thing)
+- Hello: "Hi! How can I help you? Tell me your deal and what the client asked for." (greet only; never dump demo asks or rush math on a greeting)`;
 
 export default async function handler(req, res) {
   applyCors(req, res);
@@ -269,7 +341,13 @@ CURRENT STATE (AUTHORITATIVE known facts, extracted deterministically by the app
 - Rate and UPI are NEVER blockers for a receipt: missing rate defaults to the saved profile rate in state.profile.hourlyRate, else ₹1,000/hr (state the assumption), missing UPI just means no QR yet ("Add UPI ID anytime to show QR"). Never ask for UPI or rate when the freelancer is asking a question or waiting for a receipt.
 - PRICE BOOK: state.priceBook holds the freelancer's flat deliverable rates. When explaining a price with price_basis "price_book", say it is the flat fee from their price book (quote price_book_label + amount exactly). Percent entries are rush guidance only.
 ${priceBookPromptLines(state.priceBook)}
-${JSON.stringify(state, null, 1)}
+CONTEXT PACK (bounded authoritative context — answer from this, never repeat an explanation already given unless asked again, never re-ask decided things):
+${buildContextPack(state, messages)}
+
+${FEW_SHOT}
+
+STATE JSON (UPI withheld, presence only in context pack):
+${JSON.stringify({ ...state, upi: state.upi ? '(saved)' : null, profile: state.profile ? { ...state.profile, upiId: state.profile.upiId ? '(saved)' : null } : null }, null, 1)}
 
 CONVERSATION SO FAR:
 ${messages.map((m) => `${m.role === 'user' ? 'You' : 'Assistant'}: ${m.text}`).join('\n') || '(none)'}
@@ -290,6 +368,10 @@ DECIDE what the freelancer wants:
 - ADVANCE GATE: state.advance (if present) = advance % and ₹ amount due to start work, with status awaiting_approval | approved_advance_pending | advance_confirmed. Answer advance questions with the math ("50% of ₹16,000 = ₹8,000"). Payment confirmation is manual by the freelancer; never claim ScopeShield verified a UPI payment.
 - Never invent a UPI ID, deal, or client ask. Never claim you sent anything to the client.
 - Ask at most ONE question per reply, only when it blocks the next action.
+- DO, DON'T ASK: discount/costly -> give floor strategy + ready reply now; draft reply (any language) -> produce the draft now in that language; new extra ask (e.g. captions) -> price it / action audit, never "shall I add it?".
+- Never repeat a price explanation already given in this conversation unless the user asks that topic again. Answer the current intent only.
+- Client switch: a new client name + deal is a NEW client context; previous clients stay recallable from CONTEXT PACK, never merged. Posts are posts: price extra posts at deal unit rate (deal / scope posts), labelled, never as reels.
+- Greeting only ("Hello"): greet + how can I help, one line. Do not dump demo asks, items, or rush math.
 
 Return ONLY valid JSON:
 {
@@ -303,7 +385,7 @@ Omit fields/priceEdit keys that do not apply.`;
   try {
     const { rawText, provider } = await callModel(prompt, 0.35);
     const parsed = parseModelJson(rawText);
-    const reply = sanitizeReply(cleanString(parsed?.reply, 3000), state);
+    const reply = sanitizeReply(cleanString(parsed?.reply, 3000), state, messages.filter((m) => m.role === 'assistant').map((m) => m.text), userMessage);
     if (!reply) throw new Error('Model returned no reply');
     const action = ACTIONS.includes(parsed?.action) ? parsed.action : 'none';
     return res.status(200).json({
