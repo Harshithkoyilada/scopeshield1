@@ -566,6 +566,27 @@ export default function App() {
     }
   };
 
+  const handleCurrencyChange = (curr) => {
+    if (curr === form.currency) return;
+    // Convert stored amounts (approx ₹83 = $1) instead of only relabelling.
+    const factor = curr === 'USD' ? 1 / 83 : 83;
+    const conv = (n) => Math.max(0, Math.round((Number(n) || 0) * factor));
+    setForm((f) => ({
+      ...f,
+      currency: curr,
+      originalDeal: conv(f.originalDeal),
+      hourlyRate: conv(f.hourlyRate),
+    }));
+    setItems((prev) =>
+      prev.map((i) => ({
+        ...i,
+        suggested_price: conv(i.suggested_price),
+        value_price: conv(i.value_price),
+      }))
+    );
+    showToast(`Switched to ${curr} (converted at approx ₹83 = $1)`);
+  };
+
   const handleRunLiveAudit = async () => {
     if (!form.originalScope.trim()) {
       setAuditError('Add your original agreed scope first.');
@@ -603,21 +624,27 @@ export default function App() {
       if (!res.ok) {
         if (data?.fallbackAllowed) {
           setAuditError(
-            data?.error || 'Live AI key not set on this server yet. Add NVIDIA_API_KEY in Vercel to enable live text audits (screenshot/voice need GEMINI_API_KEY).'
+            [data?.error, data?.details].filter(Boolean).join(' — ') ||
+              'Live AI key not set on this server yet. Add NVIDIA_API_KEY in Vercel to enable live text audits (screenshot/voice need GEMINI_API_KEY).'
           );
+          setAuditModeBadge('Audit failed — previous items shown');
           setLeftMode('redline');
           setIsAuditing(false);
           return;
         }
-        throw new Error(data?.error || 'Audit request failed.');
+        throw new Error([data?.error, data?.details].filter(Boolean).join(' — ') || 'Audit request failed.');
       }
 
       if (data.transcript) {
         setForm((f) => ({ ...f, clientChat: data.transcript }));
       }
-      if (Array.isArray(data.items) && data.items.length > 0) {
+      if (Array.isArray(data.items)) {
         setItems(data.items);
+        if (data.items.length === 0) {
+          setAuditError('Audit ran but found no distinct client requests in that chat.');
+        }
       }
+      if (data.warning) showToast(data.warning);
       if (data.replies) {
         setReplies(data.replies);
         setReplyEdited(false);
@@ -628,7 +655,7 @@ export default function App() {
       }
       setAuditModeBadge(
         data.provider === 'nvidia'
-          ? 'NVIDIA Llama live'
+          ? 'NVIDIA live'
           : audioBase64
           ? 'Gemini Audio live'
           : screenshotBase64
@@ -639,6 +666,7 @@ export default function App() {
       showToast(`Audited ${data.items?.length || 0} client requests into #${form.quoteNo}`);
     } catch (err) {
       setAuditError(err.message || 'Could not reach /api/audit. Check your connection.');
+      setAuditModeBadge('Audit failed — previous items shown');
     } finally {
       setIsAuditing(false);
     }
@@ -693,11 +721,15 @@ export default function App() {
     })),
   });
 
-  const handleCopyShareLink = () => {
+  const handleCopyShareLink = async () => {
     const url = encodeQuoteToUrl(buildSharePayload());
-    navigator.clipboard?.writeText(url);
     saveCurrentToHistory();
-    showToast(`Copied client approval link for #${form.quoteNo}`);
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast(`Copied client approval link for #${form.quoteNo}`);
+    } catch {
+      showToast('Copy failed — copy the link from the address bar instead');
+    }
   };
 
   const handlePrintPdf = () => {
@@ -705,10 +737,14 @@ export default function App() {
     window.print();
   };
 
-  const handleCopyReply = () => {
-    navigator.clipboard?.writeText(displayedReply);
+  const handleCopyReply = async () => {
     saveCurrentToHistory();
-    showToast(`Copied ${tone} reply for ${form.clientName} (${grandFormatted} total)`);
+    try {
+      await navigator.clipboard.writeText(displayedReply);
+      showToast(`Copied ${tone} reply for ${form.clientName} (${grandFormatted} total)`);
+    } catch {
+      showToast('Copy failed — select the reply text and copy manually');
+    }
   };
 
   const handlePaperMove = (e) => {
@@ -791,7 +827,7 @@ export default function App() {
               {['INR', 'USD'].map((curr) => (
                 <button
                   key={curr}
-                  onClick={() => setForm((f) => ({ ...f, currency: curr }))}
+                  onClick={() => handleCurrencyChange(curr)}
                   className={`px-2 py-1 rounded-md transition ${
                     form.currency === curr ? 'bg-[#111315] text-white' : 'text-[#5C636E]'
                   }`}

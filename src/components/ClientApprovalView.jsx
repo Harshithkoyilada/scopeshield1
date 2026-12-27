@@ -15,7 +15,9 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   const currency = quoteData.currency || 'INR';
   const pricingMode = quoteData.pricingMode === 'value' ? 'value' : 'hourly';
-  const extras = Array.isArray(quoteData.extras) ? quoteData.extras : [];
+  const extras = (Array.isArray(quoteData.extras) ? quoteData.extras : []).filter(
+    (e) => e && typeof e === 'object'
+  );
   const originalDeal = Number(quoteData.originalDeal) || 0;
   const taxRate = Number(quoteData.taxRate) || 0;
   const extraTotal = extras.reduce((sum, item) => sum + (Number(item.price) || 0), 0);

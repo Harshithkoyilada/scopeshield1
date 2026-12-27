@@ -5,7 +5,7 @@ Turn messy client WhatsApp or email scope-creep requests into an itemized Change
 ## Features
 - **Interactive Split-Screen Redline Workspace**: Click highlighted client quotes directly inside the chat bubble to toggle billable extras on the live paper invoice.
 - **Cross-Highlighted Redline Linking**: Hover any invoice row to highlight the exact client quote it came from.
-- **AI Scope Audit (`/api/audit`)**: Paste chat text to audit requests into `out_of_scope`, `needs_clarification`, and `in_scope` via NVIDIA Llama 3.3 (`NVIDIA_API_KEY`); screenshot/voice-note audit uses Gemini 2.5 Flash when `GEMINI_API_KEY` is also set.
+- **AI Scope Audit (`/api/audit`)**: Paste chat text to audit requests into `out_of_scope`, `needs_clarification`, and `in_scope` via NVIDIA Nemotron (`NVIDIA_API_KEY`); screenshot/voice-note audit uses Gemini 2.5 Flash when `GEMINI_API_KEY` is also set.
 - **Single 3D Paper Stage**: Flips cleanly between the printable PDF Change-Order Invoice (with GST & auto-UPI QR) and the Examiner-scored Client Reply (Friendly / Firm / Agency).
 - **Zero-Backend Shareable Client Approval Links**: Send a `?quote=...` link that opens directly in mobile Incognito with no login.
 

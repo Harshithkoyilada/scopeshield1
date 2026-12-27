@@ -1,25 +1,52 @@
 // Provider routing: NVIDIA (text) first when NVIDIA_API_KEY is set, Gemini
 // for screenshot/voice-note audits (multimodal) or as text fallback.
 async function callNvidia(prompt, temperature) {
-  const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: process.env.NVIDIA_MODEL || 'meta/llama-3.3-70b-instruct',
+  // meta/llama-3.3-70b-instruct hosted endpoint was deprecated (EOL Aug 2026)
+  // and rejects instantly, so default to current free-endpoint models with
+  // fallbacks in case one is retired or not entitled on this key.
+  const models = process.env.NVIDIA_MODEL
+    ? [process.env.NVIDIA_MODEL]
+    : [
+        'nvidia/nemotron-3.5-lightning-30b-a3b',
+        'z-ai/glm-5.3-flash',
+        'minimaxai/minimax-m3.1-flash',
+      ];
+  const errors = [];
+  for (const model of models) {
+    const body = {
+      model,
       messages: [{ role: 'user', content: prompt }],
       temperature,
-      max_tokens: 4096,
-    }),
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`NVIDIA API request failed (${res.status}): ${errText.slice(0, 300)}`);
+      max_tokens: 2048,
+    };
+    if (model.includes('nemotron')) {
+      body.chat_template_kwargs = { enable_thinking: false };
+    }
+    const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
+      },
+      body: JSON.stringify(body),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content || '';
+      if (content) return content;
+      errors.push(`${model}: empty response`);
+      continue;
+    }
+    const errText = (await res.text()).slice(0, 300);
+    console.error(`NVIDIA upstream ${res.status} for ${model}: ${errText}`);
+    errors.push(`${model}: HTTP ${res.status} ${errText}`);
+    // Auth failure will fail for every model; stop early with a clear hint.
+    if (res.status === 401) break;
   }
-  const data = await res.json();
-  return data?.choices?.[0]?.message?.content || '';
+  throw new Error(
+    `NVIDIA API request failed (${errors.join(' | ')}). ` +
+      'If this is 401/403, the key may be an NGC container key instead of a build.nvidia.com API key.'
+  );
 }
 
 async function callGemini(prompt, temperature, mediaParts = []) {
@@ -52,6 +79,7 @@ async function callModel(prompt, temperature, mediaParts = []) {
 
 function parseModelJson(rawText) {
   const cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/```\s*$/i, '')
     .trim();
@@ -173,7 +201,21 @@ Return ONLY valid JSON:
       clientName = 'Client',
     } = req.body || {};
 
-    if (!originalScope.trim() || (!clientChat.trim() && !screenshotBase64 && !audioBase64)) {
+    const scopeText = typeof originalScope === 'string' ? originalScope : '';
+    const chatText = typeof clientChat === 'string' ? clientChat : '';
+    if (scopeText.length > 4000 || chatText.length > 8000) {
+      return res.status(400).json({
+        error: 'Scope or chat text is too long for one audit. Trim it and retry.',
+      });
+    }
+    if (
+      (typeof screenshotBase64 === 'string' && screenshotBase64.length > 6000000) ||
+      (typeof audioBase64 === 'string' && audioBase64.length > 6000000)
+    ) {
+      return res.status(400).json({ error: 'Attachment is too large for one audit.' });
+    }
+
+    if (!scopeText.trim() || (!chatText.trim() && !screenshotBase64 && !audioBase64)) {
       return res.status(400).json({
         error: 'Provide originalScope and either clientChat text, a voice note, or a chat screenshot.',
       });
@@ -193,12 +235,12 @@ CONTEXT:
 
 ORIGINAL AGREED SCOPE:
 ---
-${originalScope}
+${scopeText}
 ---
 
 CLIENT'S MESSY CHAT / EMAIL TEXT (if provided):
 ---
-${clientChat || '(Transcribe and audit directly from the attached voice note or screenshot)'}
+${chatText || '(Transcribe and audit directly from the attached voice note or screenshot)'}
 ---
 
 RULES:
@@ -269,7 +311,7 @@ Return ONLY valid JSON matching this exact schema:
 
     // NVIDIA text models cannot read screenshots/voice notes. Without a
     // Gemini key, media-only audits fall back instead of guessing.
-    if (mediaParts.length > 0 && !process.env.GEMINI_API_KEY && !clientChat.trim()) {
+    if (mediaParts.length > 0 && !process.env.GEMINI_API_KEY && !chatText.trim()) {
       return res.status(503).json({
         error:
           'Screenshot/voice-note audit needs GEMINI_API_KEY. Paste the chat text to audit with NVIDIA instead.',
@@ -284,7 +326,10 @@ Return ONLY valid JSON matching this exact schema:
       throw new Error('Malformed JSON from model');
     }
 
-    const normalizedItems = parsed.items.map((item, idx) => {
+    const seenIds = new Set();
+    const normalizedItems = parsed.items
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+      .map((item, idx) => {
       const category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
         ? item.category
         : 'needs_clarification';
@@ -297,8 +342,11 @@ Return ONLY valid JSON matching this exact schema:
         category === 'in_scope'
           ? 0
           : Math.max(price, Math.round(Number(item.value_price) || Math.round((price * 1.5) / 100) * 100));
+      let itemId = String(item.id || `item-${idx + 1}`);
+      while (seenIds.has(itemId)) itemId = `${itemId}-${idx + 1}`;
+      seenIds.add(itemId);
       return {
-        id: item.id || `item-${idx + 1}`,
+        id: itemId,
         category,
         title: String(item.title || 'Requested Change'),
         client_quote: String(item.client_quote || ''),
@@ -314,16 +362,22 @@ Return ONLY valid JSON matching this exact schema:
       };
     });
 
-    const sourceMode = audioBase64
+    const mediaUsed = provider === 'gemini' && mediaParts.length > 0;
+    const sourceMode = mediaUsed && audioBase64
       ? 'live_audio'
-      : screenshotBase64
+      : mediaUsed && screenshotBase64
       ? 'live_vision'
       : 'live';
+    const warning =
+      mediaParts.length > 0 && !mediaUsed
+        ? 'Screenshot/voice attachment was not read (needs GEMINI_API_KEY); audit used the pasted text only.'
+        : '';
 
     return res.status(200).json({
       source: sourceMode,
       provider,
-      transcript: String(parsed.transcript || clientChat || ''),
+      warning,
+      transcript: String(parsed.transcript || chatText || ''),
       items: normalizedItems,
       replies: {
         friendly: parsed?.replies?.friendly || '',
