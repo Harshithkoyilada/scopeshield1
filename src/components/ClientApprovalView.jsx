@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
-import { buildUpiQrDataUrl } from '../utils/shareQuote';
+import { buildUpiQrDataUrl, isValidUpiIdForQr } from '../utils/shareQuote';
 import { downloadReceiptPdf } from '../utils/receipt';
 import { computeTotals, priceMathLabel, addedScopeEquation, taxLabel } from '../utils/pricing';
 import {
@@ -20,6 +20,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const drawingRef = useRef(false);
 
   const currency = quoteData.currency || 'INR';
+  const validPaymentInfo = isValidUpiIdForQr(quoteData.paymentInfo) ? String(quoteData.paymentInfo).trim() : '';
   const extras = (Array.isArray(quoteData.extras) ? quoteData.extras : []).filter(
     (e) => e && typeof e === 'object'
   );
@@ -52,7 +53,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   // QR is for the ADVANCE to start work, not the full total.
   const qrUrl =
     currency === 'INR'
-      ? buildUpiQrDataUrl(quoteData.paymentInfo, quoteData.freelancerName, advanceAmount)
+      ? buildUpiQrDataUrl(validPaymentInfo, quoteData.freelancerName, advanceAmount)
       : '';
 
   const canSign = signMode === 'type' ? typedSignature.trim().length >= 2 : hasDrawn;
@@ -166,7 +167,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
         })),
         rate: extras[0]?.rate || 0,
         taxRate,
-        upiId: quoteData.paymentInfo || '',
+        upiId: validPaymentInfo,
         currency,
         advancePct,
       });
@@ -336,7 +337,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
           {currency === 'INR' && !qrUrl && (
             <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 text-xs text-[#5C636E]">
-              No UPI ID was included in this quote, so there is no payment QR. Ask your freelancer
+              No valid UPI ID was included in this quote, so there is no payment QR. Ask your freelancer
               for their UPI ID to pay the advance {formatCurrency(advanceAmount, currency)}.
             </div>
           )}
@@ -353,7 +354,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                   Scan to pay advance via UPI
                 </div>
                 <div className="font-mono text-sm font-semibold text-[#0F766E]">
-                  {quoteData.paymentInfo}
+                  {validPaymentInfo}
                 </div>
                 <p className="text-xs text-[#5C636E]">
                   Pre-filled with advance {formatCurrency(advanceAmount, currency)} (

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { PRESETS, formatCurrency } from './data/presets';
-import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl } from './utils/shareQuote';
+import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl, isValidUpiIdForQr } from './utils/shareQuote';
 import ClientApprovalView from './components/ClientApprovalView';
 import LandingHero from './components/LandingHero';
 import ChatBubble from './components/ChatBubble';
@@ -308,6 +308,10 @@ export default function App() {
   scopeMemoryRef.current = scopeMemory;
   const [gateStore, setGateStore] = useState(loadGateStore);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [sampleMenuOpen, setSampleMenuOpen] = useState(false);
+  const [mobileSampleMenuOpen, setMobileSampleMenuOpen] = useState(false);
+  const sampleMenuRef = useRef(null);
+  const mobileSampleMenuRef = useRef(null);
   const [chatOpen, setChatOpen] = useState(false);
   const [history, setHistory] = useState(loadHistory);
 
@@ -339,6 +343,34 @@ export default function App() {
     };
   }, []);
 
+  // Sample menus are controlled (not native disclosure): close on select,
+  // outside click/tap, Escape, and any page scroll so they never linger
+  // over the hero/workspace while scrolling.
+  useEffect(() => {
+    if (!sampleMenuOpen && !mobileSampleMenuOpen) return undefined;
+    const closeMenus = () => {
+      setSampleMenuOpen(false);
+      setMobileSampleMenuOpen(false);
+    };
+    const onPointerDown = (e) => {
+      if (
+        !sampleMenuRef.current?.contains(e.target) &&
+        !mobileSampleMenuRef.current?.contains(e.target)
+      ) closeMenus();
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') closeMenus();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', closeMenus, { passive: true });
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', closeMenus);
+    };
+  }, [sampleMenuOpen, mobileSampleMenuOpen]);
+
   const extras = useMemo(
     () => items.filter((i) => i.included !== false && i.category !== 'in_scope'),
     [items]
@@ -368,12 +400,21 @@ export default function App() {
   }, [replyEdited, customReplyText, grandFormatted, replyAudit, autoFixBadge]);
 
   const advanceAmount = advanceFor(grandTotal, advancePct);
+  const paymentInfoTrimmed = paymentInfo.trim();
+  const paymentInfoValid = isValidUpiIdForQr(paymentInfoTrimmed);
+  const paymentInfoError =
+    form.currency === 'INR' && paymentInfoTrimmed && !paymentInfoValid
+      ? 'Enter a valid UPI ID like name@okhdfcbank — no QR or payment link until it is valid.'
+      : '';
+  // Only a strictly valid UPI ID may reach invoice text, QR, approval
+  // payload, receipt downloads, or chat. Invalid typing stays local.
+  const validPaymentInfo = form.currency === 'INR' && paymentInfoValid ? paymentInfoTrimmed : '';
   const currentGateKey = gateKey({ quoteNo: form.quoteNo, clientName: form.clientName, total: grandTotal });
   const gateEntry = getGateEntry(gateStore, currentGateKey);
   const qrUrl = useMemo(() => {
     if (form.currency !== 'INR') return '';
-    return buildUpiQrDataUrl(paymentInfo, form.freelancerName, advanceAmount);
-  }, [paymentInfo, form.freelancerName, advanceAmount, form.currency]);
+    return buildUpiQrDataUrl(validPaymentInfo, form.freelancerName, advanceAmount);
+  }, [validPaymentInfo, form.freelancerName, advanceAmount, form.currency]);
 
   const updateGate = (status) => {
     const next = setGateStatus(gateStore, currentGateKey, status, {
@@ -382,6 +423,24 @@ export default function App() {
     });
     setGateStore(next);
     saveGateStore(next);
+    // A preset/demo receipt may reach approval/advance without a live audit.
+    // Record the current receipt first (labelled sample when demo) so Scope
+    // Memory never says "No clients yet" after advance confirmation.
+    const hasMemory = listClientSummaries(scopeMemoryRef.current).some(
+      (c) => c.name.trim().toLowerCase() === form.clientName.trim().toLowerCase()
+    );
+    if (!hasMemory) {
+      recordScopeMemory({
+        auditId: `gate-${currentGateKey}`,
+        clientName: form.clientName,
+        deal: form.originalDeal,
+        items,
+        taxRate,
+        sample: auditModeBadge === 'Demo preset',
+        lastAsk: form.clientChat,
+        status,
+      });
+    }
     const memNext = setMemoryAuditStatus(scopeMemoryRef.current, form.clientName, null, status);
     scopeMemoryRef.current = memNext;
     setScopeMemory(memNext);
@@ -391,7 +450,7 @@ export default function App() {
 
   // Scope Memory recording: only completed audit runs, deduped by audit id
   // inside recordAudit so chat sync / price edits never double-count.
-  const recordScopeMemory = ({ auditId, clientName, deal, items: auditItems, taxRate: tr, sample, lastAsk }) => {
+  const recordScopeMemory = ({ auditId, clientName, deal, items: auditItems, taxRate: tr, sample, lastAsk, status = 'awaiting_approval' }) => {
     const totals = computeTotals({ deal, items: auditItems, taxRate: tr });
     const result = recordAudit(scopeMemoryRef.current, {
       id: auditId || `ws-${Date.now()}`,
@@ -406,7 +465,7 @@ export default function App() {
         category: i.category,
         included: i.included !== false,
       })),
-      status: 'awaiting_approval',
+      status,
       sample: Boolean(sample),
       lastAsk: lastAsk || '',
     });
@@ -833,7 +892,7 @@ export default function App() {
     currency: form.currency,
     pricingMode,
     taxRate,
-    paymentInfo,
+    paymentInfo: validPaymentInfo,
     advancePct: advancePct,
     advanceAmount,
     extras: extras.map((e) => ({
@@ -932,7 +991,7 @@ export default function App() {
     items,
     rate: form.hourlyRate,
     taxRate,
-    upiId: paymentInfo,
+    upiId: validPaymentInfo,
     currency: form.currency,
     advancePct: advancePct,
   });
@@ -1056,15 +1115,23 @@ export default function App() {
             </div>
           </div>
 
-          <details className="hidden md:block relative">
-            <summary className="list-none cursor-pointer px-3 py-1.5 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315]">
+          <div className="hidden md:block relative" ref={sampleMenuRef}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={sampleMenuOpen}
+              onClick={() => setSampleMenuOpen((open) => !open)}
+              className="min-h-[44px] cursor-pointer px-3 py-1.5 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315]"
+            >
               Try a sample
-            </summary>
-            <div className="absolute right-0 mt-2 w-52 rounded-xl bg-white border border-[#E5E3DC] shadow-xl p-1.5 z-40">
+            </button>
+            {sampleMenuOpen && (
+            <div role="menu" className="absolute right-0 mt-2 w-52 rounded-xl bg-white border border-[#E5E3DC] shadow-xl p-1.5 z-40">
               {Object.values(PRESETS).map((p) => (
                 <button
                   key={p.key}
-                  onClick={() => handleLoadPreset(p.key)}
+                  role="menuitem"
+                  onClick={() => { setSampleMenuOpen(false); handleLoadPreset(p.key); }}
                   className={`block w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition ${
                     presetKey === p.key ? 'bg-[#111315] text-white' : 'text-[#3F4650] hover:bg-[#F7F6F2]'
                   }`}
@@ -1073,7 +1140,8 @@ export default function App() {
                 </button>
               ))}
             </div>
-          </details>
+            )}
+          </div>
 
           <div className="flex items-center gap-2">
             <div className="inline-flex bg-white border border-[#E5E3DC] rounded-lg p-0.5 text-[11px] font-semibold">
@@ -1108,15 +1176,23 @@ export default function App() {
         </div>
 
         <div className="lg:hidden border-t border-[#E5E3DC] px-4 py-2 space-y-2 bg-white/75">
-          <details>
-            <summary className="list-none cursor-pointer text-xs font-semibold text-[#111315] py-1">
+          <div ref={mobileSampleMenuRef}>
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={mobileSampleMenuOpen}
+              onClick={() => setMobileSampleMenuOpen((open) => !open)}
+              className="min-h-[44px] cursor-pointer text-xs font-semibold text-[#111315] py-1"
+            >
               Try a sample
-            </summary>
-            <div className="flex items-center gap-1 overflow-x-auto pt-1">
+            </button>
+            {mobileSampleMenuOpen && (
+            <div role="menu" className="flex items-center gap-1 overflow-x-auto pt-1">
               {Object.values(PRESETS).map((p) => (
                 <button
                   key={p.key}
-                  onClick={() => handleLoadPreset(p.key)}
+                  role="menuitem"
+                  onClick={() => { setMobileSampleMenuOpen(false); handleLoadPreset(p.key); }}
                   className={`px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 transition ${
                     presetKey === p.key
                       ? 'bg-[#111315] text-white'
@@ -1127,7 +1203,8 @@ export default function App() {
                 </button>
               ))}
             </div>
-          </details>
+            )}
+          </div>
           <div className="inline-flex w-full bg-[#EFEDE6] rounded-lg p-0.5 text-xs font-semibold">
             <button
               onClick={() => setMobilePane('chat')}
@@ -1615,12 +1692,21 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <input
-                    value={paymentInfo}
-                    onChange={(e) => setPaymentInfo(e.target.value)}
-                    placeholder="Your UPI ID (for QR)"
-                    className="w-36 sm:w-44 min-h-[44px] bg-white border border-[#E5E3DC] rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-[#111315]"
-                  />
+                  <div className="space-y-1">
+                    <input
+                      value={paymentInfo}
+                      onChange={(e) => setPaymentInfo(e.target.value)}
+                      placeholder="Your UPI ID (for QR)"
+                      aria-invalid={Boolean(paymentInfoError)}
+                      aria-describedby={paymentInfoError ? 'workspace-upi-error' : undefined}
+                      className={`w-36 sm:w-44 min-h-[44px] bg-white border rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none ${paymentInfoError ? 'border-rose-500 focus:border-rose-600' : 'border-[#E5E3DC] focus:border-[#111315]'}`}
+                    />
+                    {paymentInfoError && (
+                      <p id="workspace-upi-error" role="alert" className="max-w-44 text-[11px] font-medium text-rose-700">
+                        {paymentInfoError}
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1739,13 +1825,17 @@ export default function App() {
                         />
                       )}
                       <div className="text-xs text-[#5C636E] space-y-1">
-                        {paymentInfo.trim() ? (
+                        {validPaymentInfo ? (
                           <div className="font-mono text-[#111315] font-semibold">
-                            UPI: {paymentInfo}
+                            UPI: {validPaymentInfo}
                             <span className="block font-sans font-medium text-[#5C636E]">
                               QR pre-filled with advance {formatCurrency(advanceAmount, form.currency)}
                             </span>
                           </div>
+                        ) : paymentInfoError ? (
+                          <p className="font-medium text-rose-700">
+                            UPI ID is not valid yet — no payment QR is shown.
+                          </p>
                         ) : (
                           form.currency === 'INR' && (
                             <p>Add your UPI ID above to show a payment QR here.</p>
@@ -2046,7 +2136,9 @@ export default function App() {
           </p>
           {listClientSummaries(scopeMemory).length === 0 ? (
             <p className="text-xs text-[#5C636E] py-4 text-center">
-              No clients yet — run an audit and it will be remembered here.
+              {auditModeBadge === 'Demo preset'
+                ? 'Demo preset is not saved yet — run an audit or confirm the advance and this sample client will be remembered here (labelled sample).'
+                : 'No clients yet — run an audit and it will be remembered here.'}
             </p>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -2116,7 +2208,7 @@ export default function App() {
         open={chatOpen}
         onOpenChange={setChatOpen}
         workspace={{
-          upiId: paymentInfo,
+          upiId: validPaymentInfo,
           freelancerName: form.freelancerName,
           clientName: form.clientName,
           quoteNo: form.quoteNo,

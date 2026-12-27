@@ -1,7 +1,7 @@
 import { formatCurrency } from '../data/presets.js';
 import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './pricing.js';
 import { advanceFor, advanceLabel, ADVANCE_PCT } from './advance.js';
-import { buildUpiQrDataUrl } from './shareQuote.js';
+import { buildUpiQrDataUrl, isValidUpiIdForQr } from './shareQuote.js';
 
 // WhatsApp receipt: canvas PNG (2x) + plain-text summary for wa.me fallback.
 // Nothing is ever auto-sent — download is a file, WhatsApp opens the user's
@@ -22,7 +22,7 @@ export function receiptModel(data = {}) {
     items,
     rate: Math.max(0, Number(data.rate) || 0),
     taxRate,
-    upiId: String(data.upiId || ''),
+    upiId: isValidUpiIdForQr(data.upiId) ? String(data.upiId).trim() : '',
     currency: data.currency || 'INR',
     advancePct,
     advanceAmount: advanceFor(totals.grand, advancePct),

@@ -152,25 +152,16 @@ export default function LandingHero({ onTryChat }) {
               </div>
             </dl>
 
-            <div
-              className="hero-chip hero-chip-float absolute -left-3 sm:-left-8 top-16 rounded-xl bg-[#111315] text-white text-xs font-bold px-3 py-2 shadow-xl"
-              aria-hidden="true"
-            >
-              Extra reel +₹2,000
-            </div>
-            <div
-              className="hero-chip hero-chip-float absolute -right-2 sm:-right-6 top-36 rounded-xl bg-emerald-50 border border-emerald-200 text-[#065F46] text-xs font-bold px-3 py-2 shadow-lg"
-              style={{ animationDelay: '-1.6s' }}
-              aria-hidden="true"
-            >
-              Spelling fix — Free
-            </div>
-            <div
-              className="hero-chip hero-chip-float absolute -left-2 sm:-left-6 bottom-10 rounded-xl bg-white border border-[#E5E3DC] text-[#111315] text-xs font-bold px-3 py-2 shadow-lg"
-              style={{ animationDelay: '-3s' }}
-              aria-hidden="true"
-            >
-              UPI QR ready
+            <div className="mt-5 flex flex-wrap gap-2" aria-hidden="true">
+              <span className="rounded-xl bg-[#111315] text-white text-xs font-bold px-3 py-2 shadow-lg">
+                Extra reel +₹2,000
+              </span>
+              <span className="rounded-xl bg-emerald-50 border border-emerald-200 text-[#065F46] text-xs font-bold px-3 py-2 shadow-lg">
+                Spelling fix — Free
+              </span>
+              <span className="rounded-xl bg-white border border-[#E5E3DC] text-[#111315] text-xs font-bold px-3 py-2 shadow-lg">
+                UPI QR ready
+              </span>
             </div>
           </div>
           <p className="mt-4 text-center text-[11px] text-[#5C636E]">
