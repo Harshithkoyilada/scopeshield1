@@ -80,7 +80,7 @@ function evaluateReplyLive(text, grandFormatted) {
 }
 
 /**
- * Local deterministic multi-pass Examiner Loop fallback when offline or before GEMINI_API_KEY is added.
+ * Local deterministic multi-pass Examiner Loop fallback when offline or before an AI key (NVIDIA_API_KEY / GEMINI_API_KEY) is added.
  */
 function runLocalExaminerLoop(currentText, baseCleanText, extraFormatted, grandFormatted, pricingMode) {
   const before = evaluateReplyLive(currentText, grandFormatted);
@@ -488,7 +488,7 @@ export default function App() {
       setScreenshotBase64(base64Part);
       setScreenshotMime(file.type || 'image/jpeg');
       setAuditError('');
-      showToast(`Attached "${file.name}" for Gemini Vision audit`);
+      showToast(`Attached "${file.name}" for screenshot audit (needs Gemini key)`);
     };
     reader.readAsDataURL(file);
   };
@@ -509,7 +509,7 @@ export default function App() {
       setAudioBase64(base64Part);
       setAudioMime(file.type || 'audio/ogg');
       setAuditError('');
-      showToast(`Attached voice note "${file.name}" for Gemini Audio audit`);
+      showToast(`Attached voice note "${file.name}" for voice audit (needs Gemini key)`);
     };
     reader.readAsDataURL(file);
   };
@@ -603,7 +603,7 @@ export default function App() {
       if (!res.ok) {
         if (data?.fallbackAllowed) {
           setAuditError(
-            'Live Gemini key not set on this server yet. Add GEMINI_API_KEY in Vercel to enable live text, screenshot, and voice-note audits.'
+            data?.error || 'Live AI key not set on this server yet. Add NVIDIA_API_KEY in Vercel to enable live text audits (screenshot/voice need GEMINI_API_KEY).'
           );
           setLeftMode('redline');
           setIsAuditing(false);
@@ -627,7 +627,9 @@ export default function App() {
         setReplyAudit(data.reply_audit);
       }
       setAuditModeBadge(
-        audioBase64
+        data.provider === 'nvidia'
+          ? 'NVIDIA Llama live'
+          : audioBase64
           ? 'Gemini Audio live'
           : screenshotBase64
           ? 'Gemini Vision live'
@@ -1244,10 +1246,10 @@ export default function App() {
                     {isAuditing
                       ? audioBase64
                         ? 'Transcribing & Auditing Voice Note...'
-                        : 'Auditing with Gemini 2.5...'
+                        : 'Auditing with AI...'
                       : audioBase64
                       ? 'Transcribe & Audit Voice Note'
-                      : 'Run Scope Audit with Gemini'}
+                      : 'Run Scope Audit with AI'}
                   </button>
                 </div>
               )}

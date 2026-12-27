@@ -1,3 +1,70 @@
+// Provider routing: NVIDIA (text) first when NVIDIA_API_KEY is set, Gemini
+// for screenshot/voice-note audits (multimodal) or as text fallback.
+async function callNvidia(prompt, temperature) {
+  const res = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: process.env.NVIDIA_MODEL || 'meta/llama-3.3-70b-instruct',
+      messages: [{ role: 'user', content: prompt }],
+      temperature,
+      max_tokens: 4096,
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`NVIDIA API request failed (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  return data?.choices?.[0]?.message?.content || '';
+}
+
+async function callGemini(prompt, temperature, mediaParts = []) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }, ...mediaParts] }],
+      generationConfig: { temperature, responseMimeType: 'application/json' },
+    }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API request failed (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+}
+
+async function callModel(prompt, temperature, mediaParts = []) {
+  if (mediaParts.length > 0 && process.env.GEMINI_API_KEY) {
+    return { rawText: await callGemini(prompt, temperature, mediaParts), provider: 'gemini' };
+  }
+  if (process.env.NVIDIA_API_KEY) {
+    return { rawText: await callNvidia(prompt, temperature), provider: 'nvidia' };
+  }
+  return { rawText: await callGemini(prompt, temperature, mediaParts), provider: 'gemini' };
+}
+
+function parseModelJson(rawText) {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
+    throw new Error('Model did not return valid JSON');
+  }
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
@@ -11,15 +78,12 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  if (!process.env.NVIDIA_API_KEY && !process.env.GEMINI_API_KEY) {
     return res.status(503).json({
-      error: 'GEMINI_API_KEY not configured on server',
+      error: 'NVIDIA_API_KEY (or GEMINI_API_KEY) not configured on server',
       fallbackAllowed: true,
     });
   }
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   // Mode 2: 1-Click Examiner Loop Auto-Fix (Day 6 Loop Engineering)
   if (req.body?.mode === 'autofix') {
@@ -62,29 +126,8 @@ Return ONLY valid JSON:
   }
 }`;
 
-      const geminiRes = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: fixPrompt }] }],
-          generationConfig: {
-            temperature: 0.25,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-
-      if (!geminiRes.ok) {
-        return res.status(502).json({
-          error: 'Gemini Auto-Fix request failed',
-          fallbackAllowed: true,
-        });
-      }
-
-      const data = await geminiRes.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const { rawText, provider } = await callModel(fixPrompt, 0.25);
+      const parsed = parseModelJson(rawText);
 
       if (!parsed.fixed_reply) {
         throw new Error('Missing fixed_reply from model');
@@ -92,6 +135,7 @@ Return ONLY valid JSON:
 
       return res.status(200).json({
         source: 'live_examiner_loop',
+        provider,
         fixed_reply: String(parsed.fixed_reply).trim(),
         passes: Math.max(1, Number(parsed.passes) || 2),
         issues_fixed: Array.isArray(parsed.issues_fixed) ? parsed.issues_fixed.slice(0, 3) : [],
@@ -203,10 +247,10 @@ Return ONLY valid JSON matching this exact schema:
   }
 }`;
 
-    const parts = [{ text: prompt }];
+    const mediaParts = [];
 
     if (screenshotBase64) {
-      parts.push({
+      mediaParts.push({
         inlineData: {
           mimeType: screenshotMimeType || 'image/jpeg',
           data: screenshotBase64,
@@ -215,7 +259,7 @@ Return ONLY valid JSON matching this exact schema:
     }
 
     if (audioBase64) {
-      parts.push({
+      mediaParts.push({
         inlineData: {
           mimeType: audioMimeType || 'audio/webm',
           data: audioBase64,
@@ -223,31 +267,18 @@ Return ONLY valid JSON matching this exact schema:
       });
     }
 
-    const geminiRes = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-        },
-      }),
-    });
-
-    if (!geminiRes.ok) {
-      const errText = await geminiRes.text();
-      return res.status(502).json({
-        error: 'Gemini API request failed',
-        details: errText.slice(0, 300),
+    // NVIDIA text models cannot read screenshots/voice notes. Without a
+    // Gemini key, media-only audits fall back instead of guessing.
+    if (mediaParts.length > 0 && !process.env.GEMINI_API_KEY && !clientChat.trim()) {
+      return res.status(503).json({
+        error:
+          'Screenshot/voice-note audit needs GEMINI_API_KEY. Paste the chat text to audit with NVIDIA instead.',
         fallbackAllowed: true,
       });
     }
 
-    const data = await geminiRes.json();
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-    const parsed = JSON.parse(cleaned);
+    const { rawText, provider } = await callModel(prompt, 0.2, mediaParts);
+    const parsed = parseModelJson(rawText);
 
     if (!Array.isArray(parsed.items)) {
       throw new Error('Malformed JSON from model');
@@ -291,6 +322,7 @@ Return ONLY valid JSON matching this exact schema:
 
     return res.status(200).json({
       source: sourceMode,
+      provider,
       transcript: String(parsed.transcript || clientChat || ''),
       items: normalizedItems,
       replies: {
