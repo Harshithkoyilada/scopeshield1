@@ -963,6 +963,7 @@ export default function App() {
       originalDeal: r.deal,
       hourlyRate: r.rate,
       clientName: r.clientName || f.clientName,
+      projectTitle: r.projectTitle || f.projectTitle,
       originalScope: r.scope,
       clientChat: r.chat,
     }));

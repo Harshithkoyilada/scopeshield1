@@ -170,13 +170,14 @@ RULES:
    - "in_scope": clearly covered by original deliverables or included revision rounds (estimated_hours: 0, suggested_price: 0, value_price: 0, value_rationale: "", included: false).
    - "out_of_scope": clearly new deliverables, extra assets, or extra work beyond original scope (estimate realistic hours, suggested_price = Math.round(estimated_hours * ${hourlyRate}), value_price = realistic flat value-based fee reflecting business outcome/revenue/urgency typically 1.35x to 2x hourly, value_rationale = 4-8 word business outcome anchor, included: true).
    - "needs_clarification": ONLY genuinely ambiguous requests or undefined terms (provide both suggested_price and value_price + value_rationale; included: false so freelancer decides). A deadline alone ("tomorrow", "by tonight") does NOT make a clear new deliverable needs_clarification — the deliverable stays "out_of_scope" included: true; add a separate rush item only if rush delivery itself is an explicit extra ask.
-3. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
-4. Draft 3 concise, natural, non-robotic WhatsApp/email replies ("friendly", "firm", "agency") that:
+3. The client message may be Hinglish (Roman Hindi): "ek" = one, "kal tak" = by tomorrow, "bana do" = make it, "bhi" = also, "fix kar do" = fix it, "client bola" = client said. Classify the underlying asks (e.g. extra reel + thumbnail + spelling fix as separate items).
+4. Each distinct deliverable gets its OWN item — never merge separate asks (e.g. an extra reel AND a thumbnail are two items, priced separately). Keep "reason" to 1 sharp sentence comparing against the original scope.
+5. Draft 3 concise, natural, non-robotic WhatsApp/email replies ("friendly", "firm", "agency") that:
    - Acknowledge any in-scope fixes happily at no charge.
    - Present the out-of-scope extras with {{EXTRA_TOTAL}} and {{GRAND_TOTAL}} placeholders cleanly without sounding defensive.
    - Briefly mention any "needs_clarification" item if present.
    - Avoid AI slop words ("delve", "leverage", "synergy", "kindly be advised", "seamlessly").
-5. Run an internal Examiner self-check on the replies and return "reply_audit" with:
+6. Run an internal Examiner self-check on the replies and return "reply_audit" with:
    - "score": number from 8.5 to 9.5
    - "verdict": short 3-5 word badge (e.g. "Polite, Firm & Zero Slop")
    - "note": 1 crisp sentence explaining why the reply protects the relationship while holding pricing boundaries.
@@ -258,6 +259,15 @@ Return ONLY valid JSON matching this exact schema:
       const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
       const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
       if (bookCovered) category = 'in_scope';
+      // Spelling/typo fix inside an agreed revision round is covered,
+      // even if the model priced it (Hinglish chip receipt expectation).
+      const itemText = `${item.title || ''} ${item.client_quote || ''}`;
+      if (/revision/i.test(scopeText) && /spelling|typo/i.test(itemText) && !bookFlat) {
+        category = 'in_scope';
+      }
+      // An explicitly "extra" price-book deliverable is out of scope even
+      // if the model marked it in_scope.
+      if (bookFlat && /\bextra\b/i.test(itemText)) category = 'out_of_scope';
       // A price-book flat deliverable is clearly extra work with an agreed
       // rate — a deadline word ("tomorrow") must not demote it to
       // needs_clarification/excluded (live bug: receipt lines priced but

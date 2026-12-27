@@ -11,7 +11,7 @@ import { advanceFor, advanceLabel } from '../utils/advance';
 import { profileHasRateOrUpi } from '../utils/profile';
 import { memorySummaryForChat } from '../utils/scopeMemory';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
-import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE } from '../utils/welcome';
+import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE, buildHinglishExampleDraft } from '../utils/welcome';
 
 const DISMISS_KEY = 'scopeshield_chat_dismissed';
 const DEFAULT_RATE = 1000;
@@ -237,7 +237,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     setTyping(true);
     try {
       const { res, data } = await postJson('/api/audit', {
-        projectTitle: workspace.projectTitle,
+        projectTitle: d.projectTitle || workspace.projectTitle,
         originalScope: d.scope,
         clientChat: d.chat,
         hourlyRate: d.rate,
@@ -258,6 +258,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         deal: d.deal,
         rate: d.rate,
         clientName: d.clientName || workspace.clientName,
+        projectTitle: d.projectTitle || workspace.projectTitle,
         scope: d.scope,
         chat: d.chat,
         items,
@@ -287,6 +288,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         deal: d.deal,
         rate: d.rate,
         clientName: receipt.clientName,
+        projectTitle: receipt.projectTitle,
         scope: d.scope,
         chat: d.chat,
         upiId: receipt.upiId,
@@ -527,12 +529,23 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     // 1) Deterministic parse FIRST, every message. Known fields merge in
     //    and are never cleared — the LLM never gates extraction.
     const parsed = parseRequirement(text);
+    const explicitRequirement = Boolean(
+      !stage && parsed.dealAmount && parsed.originalScope &&
+      scopeHasDeliverable(parsed.originalScope) && parsed.clientChat
+    );
     let base = { ...draft };
-    if (hasReceipt && !stage && (parsed.dealAmount || parsed.originalScope)) {
+    if (explicitRequirement) {
+      // New explicit deal+scope+ask replaces any demo-preset/draft state;
+      // only rate/UPI carry over. Preset client/title never leak in.
+      base = { rate: draft.rate, upiId: draft.upiId };
+    } else if (hasReceipt && !stage && (parsed.dealAmount || parsed.originalScope)) {
       // New requirement after a receipt: keep rate/UPI/client, fresh deal/scope/ask.
       base = { rate: draft.rate, upiId: draft.upiId, clientName: draft.clientName };
     }
     let merged = mergeIntakeState(base, parsed);
+    if (explicitRequirement && workspace.isDemoPreset && !merged.clientName) {
+      merged = { ...merged, clientName: 'Client', projectTitle: merged.scope };
+    }
     if (stage === 'needDeal') {
       const amount = parseBareAmount(text) || parsed.dealAmount;
       if (amount) merged = { ...merged, deal: amount };
@@ -672,7 +685,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       quoteNo: workspace.quoteNo,
       freelancerName: workspace.freelancerName,
       clientName: receipt.clientName,
-      projectTitle: workspace.projectTitle,
+      projectTitle: receipt.projectTitle || workspace.projectTitle,
       originalDeal: receipt.deal,
       currency: 'INR',
       pricingMode: 'hourly',
@@ -753,10 +766,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     push({ role: 'bot', type: 'reply', text });
   };
 
-  const handleWelcomeChip = (id) => {
+  const handleWelcomeChip = async (id) => {
     setChipsUsed(true);
     if (id === 'hinglish') {
-      handleSend(HINGLISH_EXAMPLE);
+      if (typing) return;
+      stopSpeaking();
+      push({ role: 'user', text: HINGLISH_EXAMPLE });
+      setInput('');
+      setStage(null);
+      const d = buildHinglishExampleDraft({ profile, upiId: workspace.upiId });
+      setDraft(d);
+      setTyping(true);
+      try {
+        await continueFlow(d);
+      } finally {
+        setTyping(false);
+      }
     } else if (id === 'draft') {
       if (latestReceipt) handleDraftReply(latestReceipt);
       else {

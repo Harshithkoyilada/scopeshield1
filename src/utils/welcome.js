@@ -12,7 +12,27 @@ export const WELCOME_CHIPS = [
 ];
 
 export const HINGLISH_EXAMPLE =
-  '₹12k deal for 2 reels, 1 revision round. Bhaiya ek extra reel aur thumbnail kal tak bana do, aur reel 1 ki spelling fix kar do.';
+  '₹12,000 deal, 2 reels, 1 revision round. Client bola ek extra reel aur thumbnail kal tak bana do, spelling bhi fix kar do.';
+
+// The chip audits from these structured fields directly — never through
+// free-text parsing or the chat LLM, so demo-preset state cannot leak in.
+export const HINGLISH_EXAMPLE_FIELDS = {
+  deal: 12000,
+  scope: '2 reels, 1 revision round',
+  chat: 'Client bola ek extra reel aur thumbnail kal tak bana do, spelling bhi fix kar do.',
+  clientName: 'Client',
+  projectTitle: '2 reels',
+};
+
+// Fresh draft for the chip: only profile rate/UPI (or defaults) carry over.
+// Preset/draft scope, ask, items and client name are deliberately ignored.
+export function buildHinglishExampleDraft({ profile, upiId } = {}) {
+  return {
+    ...HINGLISH_EXAMPLE_FIELDS,
+    rate: profile?.hourlyRate || 1000,
+    upiId: profile?.upiId || upiId || '',
+  };
+}
 
 const inr = (n) => `₹${Number(n).toLocaleString('en-IN')}`;
 

@@ -89,6 +89,12 @@ export function parseClientName(text) {
 }
 
 const SPLIT_CUES = [
+  // Hinglish: "Client bola ek extra reel aur thumbnail kal tak bana do,
+  // spelling bhi fix kar do" — bola/kaha/maang raha = client said/asked.
+  /\bclient\s+(?:ne\s+)?(?:bola|bol\s+raha|bol\s+rahi|kaha|keh\s+raha|keh\s+rahi|maang\s+raha|mang\s+raha)\b/i,
+  /\b(?:bhaiya|bhai|bro)\s+(?=(?:ek\s+)?extra\b|thumbnail\b|spelling\b)/i,
+  /\bek\s+extra\b/i,
+  /\b(?:thumbnail|spelling)\b[^.!?]{0,50}\b(?:bana\s+do|kar\s+do|kardo|chahiye)\b/i,
   /\bclient\s+(?:now\s+)?(?:wants|asked|asks|said|says|is\s+asking)\b/i,
   /\b(?:he|she|they)\s+(?:now\s+)?(?:wants|asked|asks|said)\b/i,
   /\bnow\s+(?:wants|asking|asked)\b/i,
