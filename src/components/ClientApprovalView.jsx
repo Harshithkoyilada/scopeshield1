@@ -1,0 +1,360 @@
+import React, { useState, useRef } from 'react';
+import { formatCurrency } from '../data/presets';
+import { buildUpiQrUrl } from '../utils/shareQuote';
+
+export default function ClientApprovalView({ quoteData, onExit, onToast }) {
+  const [signMode, setSignMode] = useState('type'); // 'type' | 'draw'
+  const [typedSignature, setTypedSignature] = useState(quoteData.clientName || '');
+  const [hasDrawn, setHasDrawn] = useState(false);
+  const [drawnDataUrl, setDrawnDataUrl] = useState('');
+  const [approvedAt, setApprovedAt] = useState('');
+
+  const paperRef = useRef(null);
+  const canvasRef = useRef(null);
+  const drawingRef = useRef(false);
+
+  const currency = quoteData.currency || 'INR';
+  const pricingMode = quoteData.pricingMode === 'value' ? 'value' : 'hourly';
+  const extras = Array.isArray(quoteData.extras) ? quoteData.extras : [];
+  const originalDeal = Number(quoteData.originalDeal) || 0;
+  const taxRate = Number(quoteData.taxRate) || 0;
+  const extraTotal = extras.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+  const subtotal = originalDeal + extraTotal;
+  const taxAmt = Math.round((subtotal * taxRate) / 100);
+  const grandTotal = subtotal + taxAmt;
+  const quoteNo = quoteData.quoteNo || 'SS-104';
+
+  const qrUrl =
+    currency === 'INR'
+      ? buildUpiQrUrl(quoteData.paymentInfo, quoteData.freelancerName, grandTotal)
+      : '';
+
+  const canSign = signMode === 'type' ? typedSignature.trim().length >= 2 : hasDrawn;
+
+  const handlePaperMove = (e) => {
+    if (e.pointerType === 'touch' || !paperRef.current) return;
+    const rect = paperRef.current.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    const rotY = (x - 0.5) * 4;
+    const rotX = (0.5 - y) * 3.5;
+    paperRef.current.style.transform = `perspective(1200px) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg)`;
+  };
+
+  const handlePaperLeave = () => {
+    if (!paperRef.current) return;
+    paperRef.current.style.transform = 'perspective(1200px) rotateX(0deg) rotateY(0deg)';
+  };
+
+  const getCanvasCoords = (e) => {
+    const canvas = canvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  };
+
+  const handleDrawStart = (e) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.setPointerCapture?.(e.pointerId);
+    const ctx = canvas.getContext('2d');
+    const { x, y } = getCanvasCoords(e);
+    ctx.strokeStyle = '#111315';
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    drawingRef.current = true;
+  };
+
+  const handleDrawMove = (e) => {
+    if (!drawingRef.current || !canvasRef.current) return;
+    const ctx = canvasRef.current.getContext('2d');
+    const { x, y } = getCanvasCoords(e);
+    ctx.lineTo(x, y);
+    ctx.stroke();
+    setHasDrawn(true);
+  };
+
+  const handleDrawEnd = () => {
+    drawingRef.current = false;
+  };
+
+  const handleClearCanvas = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    setHasDrawn(false);
+    setDrawnDataUrl('');
+  };
+
+  const handleSignAndApprove = () => {
+    if (!canSign) return;
+    if (signMode === 'draw' && canvasRef.current) {
+      setDrawnDataUrl(canvasRef.current.toDataURL('image/png'));
+    }
+    const stamp = new Date().toLocaleString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+    setApprovedAt(stamp);
+    onToast?.(`Countersigned #${quoteNo} for ${formatCurrency(grandTotal, currency)}`);
+  };
+
+  const approvalMessage = `Countersigned Change-Order #${quoteNo} (${quoteData.projectTitle}) — Signed by ${
+    typedSignature.trim() || quoteData.clientName || 'Client'
+  } on ${approvedAt}. Updated Total: ${formatCurrency(grandTotal, currency)}. Approved to proceed.`;
+
+  const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(approvalMessage)}`;
+
+  const handleCopyConfirmation = () => {
+    navigator.clipboard?.writeText(approvalMessage);
+    onToast?.(`Copied signed confirmation for ${quoteData.freelancerName || 'Freelancer'}`);
+  };
+
+  return (
+    <div className="max-w-xl mx-auto py-6 px-4 space-y-4">
+      {onExit && (
+        <button
+          onClick={onExit}
+          className="no-print text-xs font-semibold text-[#5C636E] hover:text-[#111315] border border-[#E5E3DC] bg-white px-3 py-1.5 rounded-lg transition"
+        >
+          Back to workspace
+        </button>
+      )}
+
+      <div className="stage-3d">
+        <div
+          ref={paperRef}
+          onPointerMove={handlePaperMove}
+          onPointerLeave={handlePaperLeave}
+          className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-6 sm:p-8 space-y-6"
+        >
+          <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#E5E3DC]">
+            <div>
+              <div className="text-xs font-semibold uppercase tracking-wider text-[#0F766E]">
+                {quoteData.freelancerName || 'Freelancer Studio'}
+              </div>
+              <h1 className="font-serif-display text-3xl text-[#111315] mt-1 leading-tight">
+                {approvedAt ? 'Countersigned Change Order' : 'Change-Order Approval'}
+              </h1>
+              <p className="text-xs text-[#5C636E] mt-1">
+                Prepared for{' '}
+                <strong className="text-[#111315]">{quoteData.clientName || 'Client'}</strong> ·{' '}
+                {quoteData.projectTitle || 'Project Update'}
+              </p>
+            </div>
+            <div className="text-right space-y-1 shrink-0">
+              <span className="inline-block font-mono text-xs px-2.5 py-1 rounded-md bg-[#F7F6F2] border border-[#E5E3DC]">
+                #{quoteNo}
+              </span>
+              <div className="text-[10px] font-mono uppercase tracking-wider text-[#5C636E]">
+                {pricingMode === 'value' ? 'Flat Value Fee' : 'Hourly Estimate'}
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 text-sm">
+            <div className="flex justify-between py-2 border-b border-[#F1EFE9]">
+              <span className="text-[#5C636E]">Original Agreed Scope</span>
+              <span className="font-mono font-semibold">
+                {formatCurrency(originalDeal, currency)}
+              </span>
+            </div>
+
+            {extras.map((ex, idx) => (
+              <div
+                key={`${ex.title}-${idx}`}
+                className="flex justify-between items-start gap-4 py-2 border-b border-[#F1EFE9]"
+              >
+                <div>
+                  <div className="font-semibold text-[#111315]">+ {ex.title}</div>
+                  <div className="text-xs text-[#5C636E]">
+                    {pricingMode === 'value'
+                      ? ex.basis || 'Flat value-based deliverable'
+                      : `${ex.hours}h added deliverable`}
+                  </div>
+                </div>
+                <span className="font-mono font-semibold text-[#0F766E]">
+                  +{formatCurrency(ex.price, currency)}
+                </span>
+              </div>
+            ))}
+
+            {taxRate > 0 && (
+              <div className="flex justify-between py-1 text-[#5C636E]">
+                <span>Tax / GST ({taxRate}%)</span>
+                <span className="font-mono">{formatCurrency(taxAmt, currency)}</span>
+              </div>
+            )}
+
+            <div className="pt-2 flex justify-between text-base font-bold">
+              <span>Updated Total</span>
+              <span className="font-mono text-[#0F766E]">
+                {formatCurrency(grandTotal, currency)}
+              </span>
+            </div>
+          </div>
+
+          {qrUrl && (
+            <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 flex items-center gap-4">
+              <img
+                src={qrUrl}
+                alt="UPI QR"
+                className="w-24 h-24 rounded-lg bg-white p-1 border border-[#E5E3DC]"
+              />
+              <div className="space-y-1">
+                <div className="text-xs font-bold uppercase tracking-wider text-[#111315]">
+                  Scan to pay via UPI
+                </div>
+                <div className="font-mono text-sm font-semibold text-[#0F766E]">
+                  {quoteData.paymentInfo}
+                </div>
+                <p className="text-xs text-[#5C636E]">
+                  Pre-filled with {formatCurrency(grandTotal, currency)}.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {!approvedAt ? (
+            <div className="rounded-xl border border-[#E5E3DC] bg-[#FAF9F6] p-4 space-y-3 no-print">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-[#111315]">Client Signature</span>
+                <div className="inline-flex bg-[#EFEDE6] rounded-lg p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setSignMode('type')}
+                    className={`px-2.5 py-1 rounded-md transition ${
+                      signMode === 'type' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+                    }`}
+                  >
+                    Type
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSignMode('draw')}
+                    className={`px-2.5 py-1 rounded-md transition ${
+                      signMode === 'draw' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+                    }`}
+                  >
+                    Draw
+                  </button>
+                </div>
+              </div>
+
+              {signMode === 'type' ? (
+                <div className="space-y-2">
+                  <input
+                    value={typedSignature}
+                    onChange={(e) => setTypedSignature(e.target.value)}
+                    placeholder="Type full name to sign"
+                    className="w-full rounded-lg border border-[#E5E3DC] bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#111315]"
+                  />
+                  <div className="rounded-lg bg-white border border-dashed border-[#CBD5E1] px-4 py-3 text-center">
+                    <span className="font-serif-display italic text-2xl text-[#111315]">
+                      {typedSignature.trim() || 'Your signature preview'}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <canvas
+                    ref={canvasRef}
+                    width={480}
+                    height={110}
+                    onPointerDown={handleDrawStart}
+                    onPointerMove={handleDrawMove}
+                    onPointerUp={handleDrawEnd}
+                    onPointerLeave={handleDrawEnd}
+                    className="w-full h-28 rounded-lg bg-white border border-[#CBD5E1] touch-none cursor-crosshair"
+                  />
+                  <div className="flex items-center justify-between text-[11px] text-[#5C636E]">
+                    <span>Draw with mouse or finger</span>
+                    <button
+                      type="button"
+                      onClick={handleClearCanvas}
+                      className="font-semibold text-[#111315] hover:underline"
+                    >
+                      Clear pad
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={!canSign}
+                onClick={handleSignAndApprove}
+                className="w-full rounded-xl bg-[#111315] hover:bg-[#23272B] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm py-3.5 transition"
+              >
+                Sign &amp; Approve Change Order ({formatCurrency(grandTotal, currency)})
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="rounded-xl bg-[#F0FDF4] border border-[#A7F3D0] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#065F46]">
+                    Countersigned &amp; Approved
+                  </div>
+                  <div className="text-xs text-[#047857]">
+                    Signed by{' '}
+                    <strong>{typedSignature.trim() || quoteData.clientName || 'Client'}</strong>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#065F46]">
+                    {approvedAt} · Ref #{quoteNo}
+                  </div>
+                </div>
+                <div className="bg-white border border-[#BBF7D0] rounded-lg px-4 py-2 min-w-[150px] text-center">
+                  {signMode === 'draw' && drawnDataUrl ? (
+                    <img src={drawnDataUrl} alt="Client signature" className="h-10 mx-auto" />
+                  ) : (
+                    <span className="font-serif-display italic text-2xl text-[#111315]">
+                      {typedSignature.trim() || quoteData.clientName}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold py-3 px-3 transition"
+                >
+                  Download Signed PDF
+                </button>
+                <a
+                  href={whatsappUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-xl bg-[#111315] hover:bg-[#23272B] text-white text-xs font-semibold py-3 px-3 text-center transition"
+                >
+                  Confirm on WhatsApp
+                </a>
+                <button
+                  type="button"
+                  onClick={handleCopyConfirmation}
+                  className="rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] text-xs font-semibold py-3 px-3 transition"
+                >
+                  Copy Text
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

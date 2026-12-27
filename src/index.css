@@ -1,0 +1,137 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #F7F6F2;
+  --ink: #111315;
+  --muted: #5C636E;
+  --hairline: #E5E3DC;
+  --emerald-ink: #0F766E;
+}
+
+body {
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--ink);
+}
+
+.font-serif-display {
+  font-family: 'Instrument Serif', Georgia, serif;
+}
+
+.font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Single signature 3D surface: ONLY the paper invoice stage */
+.stage-3d {
+  perspective: 1200px;
+}
+
+.paper-3d {
+  transform-style: preserve-3d;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.28s ease;
+  box-shadow: 0 24px 54px -22px rgba(17, 19, 21, 0.18), 0 6px 18px -6px rgba(17, 19, 21, 0.06);
+  will-change: transform;
+}
+
+@keyframes flipPaper {
+  0% {
+    opacity: 0;
+    transform: perspective(1200px) rotateY(-10deg) translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1200px) rotateY(0deg) translateY(0);
+  }
+}
+
+.flip-paper {
+  animation: flipPaper 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Inline redline highlights inside client chat bubbles */
+.redline-mark {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 4px;
+  transition: background-color 0.16s ease, box-shadow 0.16s ease, color 0.16s ease;
+}
+
+.redline-out-active {
+  background: #DCFCE7;
+  border-bottom: 2px solid #0F766E;
+  color: #064E3B;
+}
+
+.redline-out-off {
+  background: #F1F5F9;
+  border-bottom: 2px dashed #94A3B8;
+  color: #475569;
+  text-decoration: line-through;
+}
+
+.redline-clarify-active {
+  background: #FEF3C7;
+  border-bottom: 2px solid #B45309;
+  color: #78350F;
+}
+
+.redline-clarify-off {
+  background: #FFFBEB;
+  border-bottom: 2px dashed #D97706;
+  color: #92400E;
+}
+
+.redline-in {
+  background: #F1F5F9;
+  border-bottom: 1.5px solid #CBD5E1;
+  color: #475569;
+}
+
+.redline-linked {
+  box-shadow: 0 0 0 2px #111315 !important;
+}
+
+/* Specific toast transition */
+@keyframes toastIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-in {
+  animation: toastIn 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .paper-3d,
+  .flip-paper,
+  .toast-in {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-paper {
+    transform: none !important;
+    box-shadow: none !important;
+    border: 1px solid #E5E3DC !important;
+    max-width: 100% !important;
+  }
+}
