@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
 import { buildUpiQrDataUrl } from '../utils/shareQuote';
+import { computeTotals, priceMathLabel, addedScopeEquation, taxLabel } from '../utils/pricing';
 
 export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const [signMode, setSignMode] = useState('type'); // 'type' | 'draw'
@@ -14,16 +15,16 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const drawingRef = useRef(false);
 
   const currency = quoteData.currency || 'INR';
-  const pricingMode = quoteData.pricingMode === 'value' ? 'value' : 'hourly';
   const extras = (Array.isArray(quoteData.extras) ? quoteData.extras : []).filter(
     (e) => e && typeof e === 'object'
   );
   const originalDeal = Number(quoteData.originalDeal) || 0;
   const taxRate = Number(quoteData.taxRate) || 0;
-  const extraTotal = extras.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
-  const subtotal = originalDeal + extraTotal;
-  const taxAmt = Math.round((subtotal * taxRate) / 100);
-  const grandTotal = subtotal + taxAmt;
+  const { extraTotal, taxAmt, grand: grandTotal } = computeTotals({
+    deal: originalDeal,
+    items: extras,
+    taxRate,
+  });
   const quoteNo = quoteData.quoteNo || 'SS-104';
 
   const qrUrl =
@@ -160,8 +161,8 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 {quoteData.projectTitle || 'Project Update'}
               </p>
               <p className="text-[11px] text-[#5C636E] mt-1">
-                Demo confirmation: after approving, send the confirmation text back to your
-                freelancer so they can lock this in.
+                This is the client approval page from your freelancer's link. After approving,
+                send the confirmation text back so they can lock this in.
               </p>
             </div>
             <div className="text-right space-y-1 shrink-0">
@@ -169,7 +170,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 #{quoteNo}
               </span>
               <div className="text-[10px] font-mono uppercase tracking-wider text-[#5C636E]">
-                {pricingMode === 'value' ? 'Flat Value Fee' : 'Hourly Estimate'}
+                Priced by hours × rate
               </div>
             </div>
           </div>
@@ -189,10 +190,8 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               >
                 <div>
                   <div className="font-semibold text-[#111315]">+ {ex.title}</div>
-                  <div className="text-xs text-[#5C636E]">
-                    {pricingMode === 'value'
-                      ? ex.basis || 'Flat value-based deliverable'
-                      : `${ex.hours}h added deliverable`}
+                  <div className="text-xs font-mono text-[#5C636E]">
+                    {priceMathLabel(ex, ex.rate, currency)}
                   </div>
                 </div>
                 <span className="font-mono font-semibold text-[#0F766E]">
@@ -201,9 +200,13 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               </div>
             ))}
 
+            <div className="flex justify-between py-1 text-[#0F766E] font-semibold">
+              <span>Added scope</span>
+              <span className="font-mono">{addedScopeEquation(extras, currency)}</span>
+            </div>
             {taxRate > 0 && (
               <div className="flex justify-between py-1 text-[#5C636E]">
-                <span>Tax / GST ({taxRate}%)</span>
+                <span>{taxLabel(taxRate, extraTotal, taxAmt, currency)}</span>
                 <span className="font-mono">{formatCurrency(taxAmt, currency)}</span>
               </div>
             )}

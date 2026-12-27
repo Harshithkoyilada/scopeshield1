@@ -4,6 +4,7 @@ import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl } from './utils
 import ClientApprovalView from './components/ClientApprovalView';
 import LandingHero from './components/LandingHero';
 import ChatBubble from './components/ChatBubble';
+import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './utils/pricing';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -67,14 +68,8 @@ async function postAudit(body) {
   }
 }
 
-function getActivePrice(item, pricingMode) {
-  if (!item || item.category === 'in_scope') return 0;
-  if (pricingMode === 'value') {
-    const vp = Number(item.value_price);
-    if (vp > 0) return vp;
-    return Math.round(((Number(item.suggested_price) || 0) * 1.5) / 100) * 100;
-  }
-  return Number(item.suggested_price) || 0;
+function getActivePrice(item) {
+  return itemPrice(item);
 }
 
 /**
@@ -161,10 +156,7 @@ function runLocalExaminerLoop(currentText, baseCleanText, extraFormatted, grandF
 
   // Pass 2: Guarantee exact updated total & pricing framing
   if (grandFormatted && !text.includes(grandFormatted)) {
-    const basisNote =
-      pricingMode === 'value'
-        ? `Flat value add-on: ${extraFormatted} (updated total: ${grandFormatted}).`
-        : `Add-on total: ${extraFormatted} (updated total: ${grandFormatted}).`;
+    const basisNote = `Add-on total: ${extraFormatted} (updated total: ${grandFormatted}).`;
     text = `${text}\n\n${basisNote} Reply 'approved' and I'll lock it in.`;
     fixes.push(`locked in exact total (${grandFormatted})`);
   }
@@ -246,7 +238,7 @@ export default function App() {
   const [mobilePane, setMobilePane] = useState('chat');
   const [leftMode, setLeftMode] = useState('redline'); // 'redline' | 'edit'
   const [rightFace, setRightFace] = useState('invoice'); // 'invoice' | 'reply'
-  const [pricingMode, setPricingMode] = useState('hourly'); // 'hourly' | 'value'
+  const pricingMode = 'hourly'; // one price truth: hours × rate (value pricing removed from main flow)
   const [clientPreviewOpen, setClientPreviewOpen] = useState(Boolean(sharedQuote));
   const [hoveredId, setHoveredId] = useState(null);
   const [scopeExpanded, setScopeExpanded] = useState(false);
@@ -329,22 +321,11 @@ export default function App() {
     [items]
   );
 
-  const hourlyExtraTotal = useMemo(
-    () => extras.reduce((sum, i) => sum + getActivePrice(i, 'hourly'), 0),
-    [extras]
-  );
-
-  const valueExtraTotal = useMemo(
-    () => extras.reduce((sum, i) => sum + getActivePrice(i, 'value'), 0),
-    [extras]
-  );
-
-  const extraTotal = pricingMode === 'value' ? valueExtraTotal : hourlyExtraTotal;
-  const valueUplift = valueExtraTotal - hourlyExtraTotal;
-
-  const subtotal = (Number(form.originalDeal) || 0) + extraTotal;
-  const taxAmt = Math.round((subtotal * (Number(taxRate) || 0)) / 100);
-  const grandTotal = subtotal + taxAmt;
+  const { extraTotal, taxAmt, grand: grandTotal } = computeTotals({
+    deal: form.originalDeal,
+    items: extras,
+    taxRate,
+  });
   const extraFormatted = formatCurrency(extraTotal, form.currency);
   const grandFormatted = formatCurrency(grandTotal, form.currency);
 
@@ -395,7 +376,6 @@ export default function App() {
     setPresetKey(key);
     setLeftMode('redline');
     setRightFace('invoice');
-    setPricingMode('hourly');
     setClientPreviewOpen(false);
     setAuditError('');
     setAuditModeBadge('Demo preset');
@@ -424,27 +404,12 @@ export default function App() {
     showToast(`Loaded ${p.label} redline (#${p.quoteNo})`);
   };
 
-  const handleSwitchPricingMode = (nextMode) => {
-    if (nextMode === pricingMode) return;
-    setPricingMode(nextMode);
-    setAutoFixBadge('');
-    if (nextMode === 'value' && valueUplift > 0) {
-      showToast(
-        `Switched to Value Pricing (+${formatCurrency(valueUplift, form.currency)} vs hourly on #${form.quoteNo})`
-      );
-    } else if (nextMode === 'value') {
-      showToast(`Switched to Flat Value Pricing on #${form.quoteNo}`);
-    } else {
-      showToast(`Switched to Hourly Pricing (${formatCurrency(form.hourlyRate, form.currency)}/hr)`);
-    }
-  };
-
   const handleToggleItem = (id) => {
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id || it.category === 'in_scope') return it;
         const nextIncluded = !it.included;
-        const activePrice = getActivePrice(it, pricingMode);
+        const activePrice = getActivePrice(it);
         showToast(
           nextIncluded
             ? `Added "${it.title}" (+${formatCurrency(activePrice, form.currency)}) to #${form.quoteNo}`
@@ -463,6 +428,7 @@ export default function App() {
           ? {
               ...it,
               estimated_hours: hrs,
+              flat_fee: false,
               suggested_price: Math.round(hrs * (Number(form.hourlyRate) || 0)),
             }
           : it
@@ -475,9 +441,7 @@ export default function App() {
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id) return it;
-        return pricingMode === 'value'
-          ? { ...it, value_price: price }
-          : { ...it, suggested_price: price };
+        return { ...it, suggested_price: price, flat_fee: true };
       })
     );
   };
@@ -550,7 +514,7 @@ export default function App() {
       setScreenshotBase64(base64Part);
       setScreenshotMime(file.type || 'image/jpeg');
       setAuditError('');
-      showToast(`Attached "${file.name}" for screenshot audit (needs Gemini key)`);
+      showToast(`Attached "${file.name}". Screenshot reading is unavailable on this server — paste the chat text too.`);
     };
     reader.readAsDataURL(file);
   };
@@ -575,7 +539,7 @@ export default function App() {
       setAudioBase64(base64Part);
       setAudioMime(file.type || 'audio/ogg');
       setAuditError('');
-      showToast(`Attached voice note "${file.name}" for voice audit (needs Gemini key)`);
+      showToast(`Attached voice note "${file.name}". Transcription is unavailable on this server — paste the transcript or use chat mic.`);
     };
     reader.readAsDataURL(file);
   };
@@ -621,7 +585,7 @@ export default function App() {
           setAudioUrl(dataUrl);
           setAudioBase64(base64Part);
           setAudioMime(mimeType);
-          showToast('Recorded voice note — click Transcribe & Audit Voice Note');
+          showToast('Recorded. Transcription is unavailable on this server — use chat mic or paste the transcript.');
         };
         reader.readAsDataURL(blob);
       };
@@ -795,8 +759,10 @@ export default function App() {
     extras: extras.map((e) => ({
       title: e.title,
       hours: e.estimated_hours,
+      rate: form.hourlyRate,
+      flat_fee: Boolean(e.flat_fee),
       basis: e.value_rationale || '',
-      price: getActivePrice(e, pricingMode),
+      price: getActivePrice(e),
     })),
   });
 
@@ -905,26 +871,29 @@ export default function App() {
             <div className="flex items-baseline gap-2">
               <span className="font-bold tracking-tight text-sm text-[#111315]">ScopeShield</span>
               <span className="hidden sm:inline text-xs text-[#5C636E]">
-                Chat &amp; Voice-to-Invoice Redline Workspace
+                Price extra work. Get client approval.
               </span>
             </div>
           </div>
 
-          <div className="hidden md:flex items-center gap-1 bg-white border border-[#E5E3DC] rounded-lg p-0.5">
-            {Object.values(PRESETS).map((p) => (
-              <button
-                key={p.key}
-                onClick={() => handleLoadPreset(p.key)}
-                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition ${
-                  presetKey === p.key
-                    ? 'bg-[#111315] text-white'
-                    : 'text-[#5C636E] hover:text-[#111315]'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+          <details className="hidden md:block relative">
+            <summary className="list-none cursor-pointer px-3 py-1.5 rounded-lg bg-white border border-[#E5E3DC] hover:border-[#111315] text-xs font-semibold text-[#111315]">
+              Try a sample
+            </summary>
+            <div className="absolute right-0 mt-2 w-52 rounded-xl bg-white border border-[#E5E3DC] shadow-xl p-1.5 z-40">
+              {Object.values(PRESETS).map((p) => (
+                <button
+                  key={p.key}
+                  onClick={() => handleLoadPreset(p.key)}
+                  className={`block w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition ${
+                    presetKey === p.key ? 'bg-[#111315] text-white' : 'text-[#3F4650] hover:bg-[#F7F6F2]'
+                  }`}
+                >
+                  Sample: {p.label === 'Freelance Dev' ? 'Developer' : p.label}
+                </button>
+              ))}
+            </div>
+          </details>
 
           <div className="flex items-center gap-2">
             <div className="inline-flex bg-white border border-[#E5E3DC] rounded-lg p-0.5 text-[11px] font-semibold">
@@ -953,21 +922,26 @@ export default function App() {
         </div>
 
         <div className="lg:hidden border-t border-[#E5E3DC] px-4 py-2 space-y-2 bg-white/75">
-          <div className="flex items-center gap-1 overflow-x-auto">
-            {Object.values(PRESETS).map((p) => (
-              <button
-                key={p.key}
-                onClick={() => handleLoadPreset(p.key)}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 transition ${
-                  presetKey === p.key
-                    ? 'bg-[#111315] text-white'
-                    : 'bg-white border border-[#E5E3DC] text-[#5C636E]'
-                }`}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
+          <details>
+            <summary className="list-none cursor-pointer text-xs font-semibold text-[#111315] py-1">
+              Try a sample
+            </summary>
+            <div className="flex items-center gap-1 overflow-x-auto pt-1">
+              {Object.values(PRESETS).map((p) => (
+                <button
+                  key={p.key}
+                  onClick={() => handleLoadPreset(p.key)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 transition ${
+                    presetKey === p.key
+                      ? 'bg-[#111315] text-white'
+                      : 'bg-white border border-[#E5E3DC] text-[#5C636E]'
+                  }`}
+                >
+                  Sample: {p.label === 'Freelance Dev' ? 'Developer' : p.label}
+                </button>
+              ))}
+            </div>
+          </details>
           <div className="inline-flex w-full bg-[#EFEDE6] rounded-lg p-0.5 text-xs font-semibold">
             <button
               onClick={() => setMobilePane('chat')}
@@ -975,7 +949,7 @@ export default function App() {
                 mobilePane === 'chat' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
               }`}
             >
-              1. Redline Chat
+              1. Client ask
             </button>
             <button
               onClick={() => setMobilePane('invoice')}
@@ -983,7 +957,7 @@ export default function App() {
                 mobilePane === 'invoice' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
               }`}
             >
-              2. Live Invoice
+              2. Receipt
             </button>
           </div>
         </div>
@@ -1115,7 +1089,7 @@ export default function App() {
                     </span>
                   </div>
                   <div className="text-[11px] text-[#5C636E]">
-                    Click any highlight to toggle it on the invoice
+                    Click a highlighted ask to add or remove it from the receipt
                   </div>
                 </div>
                 <div className="inline-flex bg-[#EFEDE6] rounded-lg p-0.5 text-[11px] font-semibold shrink-0">
@@ -1125,7 +1099,7 @@ export default function App() {
                       leftMode === 'redline' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
                     }`}
                   >
-                    Redline
+                    Client ask
                   </button>
                   <button
                     onClick={() => setLeftMode('edit')}
@@ -1133,7 +1107,7 @@ export default function App() {
                       leftMode === 'edit' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
                     }`}
                   >
-                    Voice / Image
+                    Paste / upload
                   </button>
                 </div>
               </div>
@@ -1146,7 +1120,7 @@ export default function App() {
                         return <React.Fragment key={idx}>{seg.value}</React.Fragment>;
                       }
                       const item = seg.item;
-                      const activePrice = getActivePrice(item, pricingMode);
+                      const activePrice = getActivePrice(item);
                       let cls = 'redline-in';
                       let chip = 'Covered';
                       if (item.category === 'out_of_scope') {
@@ -1203,12 +1177,12 @@ export default function App() {
                     <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#5C636E]">
                       <span>Detected Requests ({items.length})</span>
                       <span className="font-mono text-[10px] text-[#0F766E]">
-                        {pricingMode === 'value' ? 'Value pricing' : 'Hourly pricing'}
+                        {formatCurrency(form.hourlyRate, form.currency)}/hr
                       </span>
                     </div>
                     {items.map((item) => {
                       const isLinked = hoveredId === item.id;
-                      const activePrice = getActivePrice(item, pricingMode);
+                      const activePrice = getActivePrice(item);
                       return (
                         <div
                           key={item.id}
@@ -1238,18 +1212,16 @@ export default function App() {
                                 <div className="text-xs font-semibold text-[#111315]">
                                   {item.title}
                                 </div>
-                                <div className="text-[11px] text-[#5C636E]">
-                                  {pricingMode === 'value' && item.value_rationale
-                                    ? item.value_rationale
-                                    : item.reason}
+                                <div className="text-[11px] text-[#5C636E]">{item.reason}</div>
+                                <div className="text-[11px] font-mono text-[#0F766E]">
+                                  {priceMathLabel(item, form.hourlyRate, form.currency)}
                                 </div>
                               </div>
                             </label>
 
                             {item.category !== 'in_scope' ? (
                               <div className="flex items-center gap-1.5 shrink-0">
-                                {pricingMode === 'hourly' && (
-                                  <>
+                                <>
                                     <input
                                       type="number"
                                       step="0.5"
@@ -1261,7 +1233,6 @@ export default function App() {
                                     />
                                     <span className="text-[10px] text-[#5C636E]">h</span>
                                   </>
-                                )}
                                 <input
                                   type="number"
                                   step="100"
@@ -1271,7 +1242,7 @@ export default function App() {
                                     handleUpdateActivePrice(item.id, e.target.value)
                                   }
                                   className="w-16 rounded border border-[#E5E3DC] px-1.5 py-0.5 text-[11px] font-mono font-semibold text-[#0F766E] text-right"
-                                  title={pricingMode === 'value' ? 'Flat value fee' : 'Hourly price'}
+                                  title="Price (editing sets a flat fee)"
                                 />
                               </div>
                             ) : (
@@ -1373,11 +1344,17 @@ export default function App() {
                     </div>
                   )}
 
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Voice transcription and screenshot reading are unavailable on this server.
+                    Paste the client text below, or use the mic in the AI chat bubble (Chrome/Edge)
+                    to voice-type it.
+                  </div>
+
                   <textarea
                     rows={5}
                     value={form.clientChat}
                     onChange={(e) => setForm((f) => ({ ...f, clientChat: e.target.value }))}
-                    placeholder="Paste client chat text—or leave blank when auditing a voice note or screenshot..."
+                    placeholder="Paste the client message here (required — voice/screenshot alone cannot be read on this server)..."
                     className="w-full rounded-lg border border-[#E5E3DC] p-3 text-xs leading-relaxed focus:outline-none focus:border-[#111315]"
                   />
 
@@ -1389,16 +1366,16 @@ export default function App() {
 
                   <button
                     type="button"
-                    disabled={isAuditing}
+                    disabled={isAuditing || !form.clientChat.trim()}
                     onClick={handleRunLiveAudit}
                     className="w-full rounded-lg bg-[#111315] hover:bg-[#23272B] disabled:opacity-50 text-white text-xs font-semibold py-2.5 transition"
                   >
                     {isAuditing
-                      ? audioBase64
-                        ? 'Transcribing & Auditing Voice Note...'
-                        : 'Auditing with AI...'
-                      : audioBase64
-                      ? 'Transcribe & Audit Voice Note'
+                      ? 'Auditing with AI...'
+                      : !form.clientChat.trim()
+                      ? 'Paste client text to audit (voice/screenshot cannot be read here)'
+                      : audioBase64 || screenshotBase64
+                      ? 'Audit pasted text (attachment will not be read)'
                       : 'Run Scope Audit with AI'}
                   </button>
                 </div>
@@ -1438,35 +1415,6 @@ export default function App() {
 
               {rightFace === 'invoice' && (
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  {/* Hourly vs. Value Pricing Switch */}
-                  <div
-                    className="inline-flex bg-white border border-[#E5E3DC] rounded-lg p-0.5 font-semibold"
-                    title="Switch between hourly rate calculation and flat value-based pricing"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchPricingMode('hourly')}
-                      className={`px-2 py-1 rounded-md text-[11px] transition ${
-                        pricingMode === 'hourly'
-                          ? 'bg-[#111315] text-white'
-                          : 'text-[#5C636E] hover:text-[#111315]'
-                      }`}
-                    >
-                      By Hours
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleSwitchPricingMode('value')}
-                      className={`px-2 py-1 rounded-md text-[11px] transition ${
-                        pricingMode === 'value'
-                          ? 'bg-[#0F766E] text-white'
-                          : 'text-[#5C636E] hover:text-[#111315]'
-                      }`}
-                    >
-                      By Value
-                    </button>
-                  </div>
-
                   <div className="inline-flex items-center gap-1 bg-white border border-[#E5E3DC] rounded-lg px-2 py-1">
                     <span className="text-[#5C636E] font-medium">GST</span>
                     {[0, 5, 18].map((pct) => (
@@ -1517,14 +1465,8 @@ export default function App() {
                         #{form.quoteNo}
                       </div>
                       <div className="text-xs text-[#5C636E]">{today}</div>
-                      <span
-                        className={`inline-block font-mono text-[10px] px-2 py-0.5 rounded border ${
-                          pricingMode === 'value'
-                            ? 'bg-[#F0FDF4] border-[#A7F3D0] text-[#065F46]'
-                            : 'bg-[#F7F6F2] border-[#E5E3DC] text-[#5C636E]'
-                        }`}
-                      >
-                        {pricingMode === 'value' ? 'Flat Value Fee' : 'Hourly Rate'}
+                      <span className="inline-block font-mono text-[10px] px-2 py-0.5 rounded border bg-[#F7F6F2] border-[#E5E3DC] text-[#5C636E]">
+                        {formatCurrency(form.hourlyRate, form.currency)}/hr
                       </span>
                     </div>
                   </div>
@@ -1534,14 +1476,7 @@ export default function App() {
                       <thead>
                         <tr className="bg-[#111315] text-[#F7F6F2] text-[11px] uppercase tracking-wider">
                           <th className="py-2.5 px-3 rounded-l-lg font-semibold">Deliverable</th>
-                          {pricingMode === 'hourly' ? (
-                            <>
-                              <th className="py-2.5 px-3 text-right font-semibold">Hrs</th>
-                              <th className="py-2.5 px-3 text-right font-semibold">Rate</th>
-                            </>
-                          ) : (
-                            <th className="py-2.5 px-3 text-left font-semibold">Value Anchor</th>
-                          )}
+                          <th className="py-2.5 px-3 text-right font-semibold">Math</th>
                           <th className="py-2.5 px-3 text-right rounded-r-lg font-semibold">
                             Amount
                           </th>
@@ -1557,18 +1492,9 @@ export default function App() {
                               {form.originalScope}
                             </div>
                           </td>
-                          {pricingMode === 'hourly' ? (
-                            <>
-                              <td className="py-3 px-3 text-right font-mono text-xs text-[#5C636E]">
-                                Fixed
-                              </td>
-                              <td className="py-3 px-3 text-right font-mono text-xs text-[#5C636E]">
-                                —
-                              </td>
-                            </>
-                          ) : (
-                            <td className="py-3 px-3 text-xs text-[#5C636E]">Base contract</td>
-                          )}
+                          <td className="py-3 px-3 text-right font-mono text-xs text-[#5C636E]">
+                            Fixed deal
+                          </td>
                           <td className="py-3 px-3 text-right font-mono font-semibold">
                             {formatCurrency(form.originalDeal, form.currency)}
                           </td>
@@ -1576,7 +1502,7 @@ export default function App() {
 
                         {extras.map((item) => {
                           const isLinked = hoveredId === item.id;
-                          const activePrice = getActivePrice(item, pricingMode);
+                          const activePrice = getActivePrice(item);
                           return (
                             <tr
                               key={item.id}
@@ -1592,20 +1518,9 @@ export default function App() {
                                   From chat: &ldquo;{item.client_quote}&rdquo;
                                 </div>
                               </td>
-                              {pricingMode === 'hourly' ? (
-                                <>
-                                  <td className="py-3 px-3 text-right font-mono text-xs">
-                                    {item.estimated_hours}h
-                                  </td>
-                                  <td className="py-3 px-3 text-right font-mono text-xs">
-                                    {formatCurrency(form.hourlyRate, form.currency)}
-                                  </td>
-                                </>
-                              ) : (
-                                <td className="py-3 px-3 text-xs text-[#5C636E]">
-                                  {item.value_rationale || 'Flat outcome-based fee'}
-                                </td>
-                              )}
+                              <td className="py-3 px-3 text-right font-mono text-xs text-[#3F4650]">
+                                {priceMathLabel(item, form.hourlyRate, form.currency)}
+                              </td>
                               <td className="py-3 px-3 text-right font-mono font-bold text-[#0F766E]">
                                 +{formatCurrency(activePrice, form.currency)}
                               </td>
@@ -1616,7 +1531,7 @@ export default function App() {
                         {extras.length === 0 && (
                           <tr>
                             <td
-                              colSpan={pricingMode === 'hourly' ? 4 : 3}
+                              colSpan={3}
                               className="py-5 text-center text-xs text-[#5C636E]"
                             >
                               Click any highlighted phrase in the client chat on the left to add it
@@ -1659,23 +1574,17 @@ export default function App() {
                         </span>
                       </div>
                       <div className="flex justify-between text-[#0F766E] font-semibold">
-                        <span>
-                          Added Scope ({extras.length})
-                          {pricingMode === 'value' ? ' · Value' : ''}
-                        </span>
+                        <span>Added scope ({extras.length})</span>
                         <span className="font-mono">+{extraFormatted}</span>
                       </div>
-                      {pricingMode === 'value' && valueUplift > 0 && (
-                        <div className="flex justify-between text-[11px] font-mono text-[#065F46] bg-[#F0FDF4] border border-[#BBF7D0] rounded-md px-2 py-1">
-                          <span>Value uplift vs hourly</span>
-                          <span className="font-semibold">
-                            +{formatCurrency(valueUplift, form.currency)}
-                          </span>
+                      {extras.length > 0 && (
+                        <div className="text-[11px] font-mono text-[#5C636E]">
+                          {addedScopeEquation(extras, form.currency)}
                         </div>
                       )}
                       {taxRate > 0 && (
                         <div className="flex justify-between text-[#5C636E]">
-                          <span>Tax / GST ({taxRate}%)</span>
+                          <span>{taxLabel(taxRate, extraTotal, taxAmt, form.currency)}</span>
                           <span className="font-mono">{formatCurrency(taxAmt, form.currency)}</span>
                         </div>
                       )}
@@ -1805,6 +1714,11 @@ export default function App() {
             </div>
 
             {rightFace === 'invoice' && (
+              <>
+              <p className="text-xs text-[#5C636E] no-print">
+                Client approval page is what your client sees from the approval link — they sign
+                there, you get the confirmation text back.
+              </p>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 no-print">
                 <button
                   onClick={handlePrintPdf}
@@ -1822,9 +1736,10 @@ export default function App() {
                   onClick={() => setClientPreviewOpen(true)}
                   className="rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition"
                 >
-                  Preview Client Sign-Off
+                  Client approval page (preview)
                 </button>
               </div>
+              </>
             )}
           </section>
         </div>
@@ -1889,7 +1804,6 @@ export default function App() {
                     </div>
                     <div className="text-xs text-[#5C636E]">
                       {h.clientName} · #{h.quoteNo}
-                      {h.pricingMode === 'value' ? ' · Value' : ''}
                     </div>
                     <div className="pt-1 flex justify-between text-xs font-mono">
                       <span className="text-[#0F766E] font-semibold">

@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import { formatCurrency } from '../data/presets';
 import { encodeQuoteToUrl, buildUpiQrDataUrl } from '../utils/shareQuote';
 import { parseRequirement, parseBareAmount, parseUpiId, scopeHasDeliverable } from '../utils/intake';
+import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from '../utils/pricing';
+import { toSpokenText, spokenReceiptSummary } from '../utils/speech';
 
 const GREETING =
   'Hi! How can I help you? Tell me your deal and what the client asked for.';
 const DISMISS_KEY = 'scopeshield_chat_dismissed';
 const DEFAULT_RATE = 1000;
+const TTS_KEY = 'scopeshield_chat_tts';
 
 const QUICK_CHIPS = [
   '₹12k deal, 2 reels, client wants 1 extra reel + thumbnail tomorrow',
@@ -52,22 +55,12 @@ function IconClose() {
   );
 }
 
-function activePrice(item, pricingMode) {
-  if (!item || item.category === 'in_scope') return 0;
-  if (pricingMode === 'value') {
-    const vp = Number(item.value_price);
-    if (vp > 0) return vp;
-    return Math.round(((Number(item.suggested_price) || 0) * 1.5) / 100) * 100;
-  }
-  return Number(item.suggested_price) || 0;
-}
-
 // Same /api/audit contract as the workspace, with timeout + safe JSON parse.
-async function postAudit(body) {
+async function postJson(path, body) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45000);
   try {
-    const res = await fetch('/api/audit', {
+    const res = await fetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -79,13 +72,13 @@ async function postAudit(body) {
       data = JSON.parse(text);
     } catch {
       throw new Error(
-        `Audit service returned an unexpected response (HTTP ${res.status}). Please retry in a moment.`
+        `Service returned an unexpected response (HTTP ${res.status}). Please retry in a moment.`
       );
     }
     return { res, data };
   } catch (err) {
     if (err.name === 'AbortError') {
-      throw new Error('Audit timed out after 45 seconds. Check your connection and retry.');
+      throw new Error('Request timed out after 45 seconds. Check your connection and retry.');
     }
     throw err;
   } finally {
@@ -101,6 +94,14 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const [stage, setStage] = useState(null); // 'needScope' | 'needAsk' | 'needDeal' | null
   const [lastDraft, setLastDraft] = useState(null);
   const [hasReceipt, setHasReceipt] = useState(false);
+  const [latestReceipt, setLatestReceipt] = useState(null);
+  const [listening, setListening] = useState(false);
+  const recognitionRef = useRef(null);
+  const [ttsOn, setTtsOn] = useState(() => {
+    try { return localStorage.getItem(TTS_KEY) === '1'; } catch { return false; }
+  });
+  const ttsOnRef = useRef(ttsOn);
+  ttsOnRef.current = ttsOn;
   const scrollRef = useRef(null);
   const inputRef = useRef(null);
   const autoOpenedRef = useRef(false);
@@ -144,6 +145,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   }, [open]);
 
   const closeChat = () => {
+    stopSpeaking();
     try {
       sessionStorage.setItem(DISMISS_KEY, '1');
     } catch {
@@ -153,24 +155,52 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const push = (msg) => setMessages((prev) => [...prev, { id: nextId(), ...msg }]);
-  const botSay = (text) => push({ role: 'bot', text });
 
-  const receiptTotals = (receipt) => {
-    const extras = receipt.items.filter((i) => i.included && i.category !== 'in_scope');
-    const extraTotal = extras.reduce(
-      (sum, i) => sum + activePrice(i, workspace.pricingMode),
-      0
-    );
-    const subtotal = receipt.deal + extraTotal;
-    const taxAmt = Math.round((subtotal * (Number(workspace.taxRate) || 0)) / 100);
-    return { extras, extraTotal, taxAmt, grand: subtotal + taxAmt };
+  // Browser-native TTS (speechSynthesis): no API, no key, ₹0.
+  const speak = (text) => {
+    if (!ttsOnRef.current || typeof window === 'undefined' || !window.speechSynthesis) return;
+    const clean = toSpokenText(text);
+    if (!clean) return;
+    const utter = new SpeechSynthesisUtterance(clean);
+    const voices = window.speechSynthesis.getVoices();
+    utter.voice =
+      voices.find((v) => v.lang === 'en-IN') ||
+      voices.find((v) => v.lang?.startsWith('hi')) ||
+      voices.find((v) => v.default) ||
+      null;
+    utter.lang = utter.voice?.lang || 'en-IN';
+    utter.rate = 1.0;
+    window.speechSynthesis.speak(utter);
   };
+  const stopSpeaking = () => {
+    try { window.speechSynthesis?.cancel(); } catch { /* unsupported */ }
+  };
+  const toggleTts = () => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) {
+      push({ role: 'bot', text: 'Voice replies are not supported in this browser. You can still read every reply here.' });
+      return;
+    }
+    const next = !ttsOn;
+    setTtsOn(next);
+    ttsOnRef.current = next;
+    try { localStorage.setItem(TTS_KEY, next ? '1' : '0'); } catch { /* private mode */ }
+    if (!next) stopSpeaking();
+    else speak('Voice replies on. I will read my replies and receipt totals aloud.');
+  };
+
+  const botSay = (text) => {
+    push({ role: 'bot', text });
+    speak(text);
+  };
+
+  const receiptTotals = (receipt) =>
+    computeTotals({ deal: receipt.deal, items: receipt.items, taxRate: workspace.taxRate });
 
   const runAudit = async (d) => {
     setLastDraft(d);
     setTyping(true);
     try {
-      const { res, data } = await postAudit({
+      const { res, data } = await postJson('/api/audit', {
         projectTitle: workspace.projectTitle,
         originalScope: d.scope,
         clientChat: d.chat,
@@ -197,6 +227,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         upiId: d.upiId || workspace.upiId || '',
       };
       setHasReceipt(true);
+      setLatestReceipt(receipt);
       setStage(null);
       setDraft({ rate: d.rate, upiId: receipt.upiId, clientName: receipt.clientName });
       if (items.length === 0) {
@@ -206,6 +237,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       } else {
         if (data.warning) botSay(data.warning);
         push({ role: 'bot', type: 'receipt', receipt });
+        speak(spokenReceiptSummary(receipt, receiptTotals(receipt)));
         botSay(
           receipt.upiId
             ? 'Receipt ready. Copy the approval link or draft the reply — nothing sends without your tap.'
@@ -266,40 +298,97 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       botSay('Got it — auditing the extra work now…');
     }
     setDraft(d);
-    runAudit(d);
+    return runAudit(d);
   };
 
-  const handleSend = (rawText) => {
-    const text = String(rawText || '').trim();
-    if (!text || typing) return;
-    push({ role: 'user', text });
-    setInput('');
+  // --- Conversational layer -------------------------------------------------
+  // Primary path: /api/chat LLM with conversation history + state, so
+  // questions get answered from memory instead of restarting intake.
+  // The rule-based intake parser below is only an offline/error fallback.
 
+  const chatState = () => {
+    const r = latestReceipt;
+    const totals = r ? receiptTotals(r) : null;
+    return {
+      clientName: r?.clientName || draft.clientName || workspace.clientName || '',
+      deal: r?.deal || draft.deal || null,
+      rate: r?.rate || draft.rate || null,
+      upi: r?.upiId || draft.upiId || workspace.upiId || null,
+      scope: r?.scope || draft.scope || '',
+      clientAsk: r?.chat || draft.chat || '',
+      items: r?.items || [],
+      totals: totals
+        ? { extraTotal: totals.extraTotal, taxAmt: totals.taxAmt, grand: totals.grand }
+        : { extraTotal: 0, taxAmt: 0, grand: 0 },
+    };
+  };
+
+  const mergeFields = (base, fields = {}) => ({
+    ...base,
+    ...(fields.deal ? { deal: fields.deal } : {}),
+    ...(fields.rate ? { rate: fields.rate } : {}),
+    ...(fields.upi ? { upiId: fields.upi } : {}),
+    ...(fields.scope ? { scope: fields.scope } : {}),
+    ...(fields.clientAsk ? { chat: fields.clientAsk } : {}),
+    ...(fields.clientName ? { clientName: fields.clientName } : {}),
+  });
+
+  const applyUpi = (upiId) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.type === 'receipt' ? { ...m, receipt: { ...m.receipt, upiId } } : m
+      )
+    );
+    setLatestReceipt((r) => (r ? { ...r, upiId } : r));
+    setDraft((d) => ({ ...d, upiId }));
+    onUpiChange?.(upiId);
+  };
+
+  const applyPriceEdit = (priceEdit) => {
+    if (!latestReceipt || !priceEdit) return false;
+    const needle = priceEdit.itemTitleMatch.toLowerCase();
+    const target = latestReceipt.items.find(
+      (i) =>
+        i.category !== 'in_scope' &&
+        (i.title.toLowerCase().includes(needle) || needle.includes(i.title.toLowerCase()))
+    );
+    if (!target) return false;
+    const items = latestReceipt.items.map((i) =>
+      i.id === target.id
+        ? { ...i, suggested_price: priceEdit.newPrice, flat_fee: true, included: true }
+        : i
+    );
+    const receipt = { ...latestReceipt, items };
+    setLatestReceipt(receipt);
+    setMessages((prev) =>
+      prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m))
+    );
+    onAuditSync?.({
+      deal: receipt.deal,
+      rate: receipt.rate,
+      clientName: receipt.clientName,
+      scope: receipt.scope,
+      chat: receipt.chat,
+      upiId: receipt.upiId,
+      items,
+      replies: receipt.replies,
+      provider: 'nvidia',
+    });
+    return true;
+  };
+
+  const fallbackIntake = (text) => {
     const parsed = parseRequirement(text);
-
-    // UPI follow-up after a receipt: attach QR without re-auditing.
     const upiOnly = parsed.upiId && !parsed.dealAmount && !parsed.originalScope;
     if (hasReceipt && upiOnly && !stage) {
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.type === 'receipt'
-            ? { ...m, receipt: { ...m.receipt, upiId: parsed.upiId } }
-            : m
-        )
-      );
-      setDraft((d) => ({ ...d, upiId: parsed.upiId }));
-      onUpiChange?.(parsed.upiId);
+      applyUpi(parsed.upiId);
       botSay('UPI QR added to your receipt above. Copy the approval link when you are ready.');
       return;
     }
-
     let d = { ...draft };
-    // A fresh requirement after a receipt starts a new draft, keeping
-    // rate/UPI/client as defaults unless the new message overrides them.
     if (hasReceipt && !stage && (parsed.dealAmount || parsed.originalScope)) {
       d = { rate: draft.rate, upiId: draft.upiId, clientName: draft.clientName };
     }
-
     if (stage === 'needDeal') {
       const amount = parseBareAmount(text) || parsed.dealAmount;
       if (amount) d.deal = amount;
@@ -311,7 +400,6 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     } else {
       if (parsed.originalScope) d.scope = parsed.originalScope;
       if (parsed.clientChat) d.chat = parsed.clientChat;
-      // Message that is only the ask ("client wants one more reel").
       if (!parsed.originalScope && !parsed.clientChat && /client\s+(wants|asked)/i.test(text)) {
         d.chat = text;
       }
@@ -320,8 +408,123 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     if (parsed.hourlyRate) d.rate = parsed.hourlyRate;
     if (parsed.upiId) d.upiId = parsed.upiId;
     if (parsed.clientName) d.clientName = parsed.clientName;
+    return continueFlow(d);
+  };
 
-    continueFlow(d);
+  const handleSend = async (rawText) => {
+    const text = String(rawText || '').trim();
+    if (!text || typing) return;
+    stopSpeaking();
+    const history = messages
+      .filter((m) => typeof m.text === 'string' && m.text.trim())
+      .map((m) => ({ role: m.role, text: m.text }));
+    push({ role: 'user', text });
+    setInput('');
+    setTyping(true);
+    try {
+      const { res, data } = await postJson('/api/chat', {
+        messages: history,
+        state: chatState(),
+        userMessage: text,
+      });
+      if (!res.ok) {
+        throw new Error(
+          [data?.error, data?.details].filter(Boolean).join(' — ') || 'Chat request failed.'
+        );
+      }
+      const fields = data.fields || {};
+      const merged = mergeFields(
+        latestReceipt
+          ? {
+              deal: latestReceipt.deal,
+              rate: latestReceipt.rate,
+              upiId: latestReceipt.upiId,
+              scope: latestReceipt.scope,
+              chat: latestReceipt.chat,
+              clientName: latestReceipt.clientName,
+            }
+          : { ...draft },
+        fields
+      );
+      setDraft(merged);
+
+      if (data.action === 'audit' && merged.deal && merged.scope && merged.chat) {
+        botSay(data.reply);
+        await continueFlow(merged);
+        return;
+      }
+      if (data.action === 'update_price') {
+        const ok = applyPriceEdit(data.priceEdit);
+        botSay(
+          ok
+            ? data.reply
+            : `I could not find that item on the current receipt. ${data.reply}`
+        );
+      } else if (data.action === 'set_field') {
+        if (fields.upi) applyUpi(fields.upi);
+        botSay(data.reply);
+      } else if (data.action === 'show_receipt' && latestReceipt) {
+        botSay(data.reply);
+        push({ role: 'bot', type: 'receipt', receipt: latestReceipt });
+      } else if (data.action === 'draft_reply' && latestReceipt) {
+        botSay(data.reply);
+        handleDraftReply(latestReceipt);
+      } else {
+        // Questions and everything else: the LLM reply IS the answer.
+        // It has state + history, so it must not restart intake.
+        botSay(data.reply);
+      }
+    } catch (err) {
+      const parsed = parseRequirement(text);
+      const looksLikeRequirement = Boolean(
+        stage || parsed.dealAmount || parsed.originalScope || parsed.clientChat || parsed.upiId
+      );
+      if (looksLikeRequirement) {
+        botSay('Chat AI is unreachable right now, so I will use the basic intake for this requirement.');
+        await fallbackIntake(text);
+        return;
+      }
+      push({
+        role: 'bot',
+        type: 'error',
+        text: err.message || 'Chat AI could not reply right now. Please retry.',
+      });
+    } finally {
+      setTyping(false);
+    }
+  };
+
+  // Mic via Web Speech API: transcript lands in the input, editable
+  // before sending. Chrome/Edge support it; others get an honest note.
+  const toggleMic = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      botSay(
+        'Voice typing is not supported in this browser (Chrome/Edge support it). Type or paste your requirement instead.'
+      );
+      return;
+    }
+    const rec = new Recognition();
+    rec.lang = 'en-IN';
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.onresult = (event) => {
+      let transcript = '';
+      for (const result of event.results) transcript += result[0].transcript;
+      setInput(transcript);
+    };
+    rec.onerror = () => {
+      setListening(false);
+      botSay('Mic could not hear that clearly. Try again or type your requirement.');
+    };
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
   };
 
   const copyText = async (text, okMsg) => {
@@ -342,14 +545,16 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       projectTitle: workspace.projectTitle,
       originalDeal: receipt.deal,
       currency: 'INR',
-      pricingMode: workspace.pricingMode,
+      pricingMode: 'hourly',
       taxRate: workspace.taxRate,
       paymentInfo: receipt.upiId || '',
       extras: extras.map((e) => ({
         title: e.title,
         hours: e.estimated_hours,
+        rate: receipt.rate,
+        flat_fee: Boolean(e.flat_fee),
         basis: e.value_rationale || '',
-        price: activePrice(e, workspace.pricingMode),
+        price: itemPrice(e),
       })),
     });
     copyText(
@@ -372,7 +577,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const renderReceipt = (receipt) => {
-    const { extraTotal, taxAmt, grand } = receiptTotals(receipt);
+    const { extras, extraTotal, taxAmt, grand } = receiptTotals(receipt);
     const qr = receipt.upiId
       ? buildUpiQrDataUrl(receipt.upiId, workspace.freelancerName, grand)
       : '';
@@ -392,7 +597,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </div>
             <div className="border-t border-dashed border-[#D8D5CC]" />
             {receipt.items.map((item) => {
-              const price = activePrice(item, workspace.pricingMode);
+              const price = itemPrice(item);
               const free = item.category === 'in_scope' || price === 0;
               const excluded = !item.included && item.category !== 'in_scope';
               return (
@@ -400,6 +605,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                   <dt className={excluded ? 'text-[#5C636E] line-through' : 'text-[#3F4650]'}>
                     {item.title}
                     {excluded ? ' (not included)' : ''}
+                    <span className="block text-[11px] text-[#5C636E]">
+                      {priceMathLabel(item, receipt.rate, 'INR')}
+                    </span>
                   </dt>
                   <dd
                     className={`font-mono font-semibold shrink-0 ${
@@ -411,9 +619,17 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                 </div>
               );
             })}
+            <div className="flex justify-between gap-3">
+              <dt className="text-[#3F4650]">Added scope</dt>
+              <dd className="font-mono font-semibold text-[#0F766E]">
+                {addedScopeEquation(extras, 'INR')}
+              </dd>
+            </div>
             {taxAmt > 0 && (
               <div className="flex justify-between gap-3">
-                <dt className="text-[#3F4650]">Tax / GST ({workspace.taxRate}%)</dt>
+                <dt className="text-[#3F4650]">
+                  {taxLabel(workspace.taxRate, extraTotal, taxAmt, 'INR')}
+                </dt>
                 <dd className="font-mono font-semibold">{formatCurrency(taxAmt, 'INR')}</dd>
               </div>
             )}
@@ -424,11 +640,10 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                 {formatCurrency(grand, 'INR')}
               </dd>
             </div>
-            {extraTotal > 0 && (
-              <p className="text-[11px] text-[#5C636E]">
-                Extra work priced at {formatCurrency(receipt.rate, 'INR')}/hr.
-              </p>
-            )}
+            <p className="text-[11px] text-[#5C636E]">
+              Total = {formatCurrency(receipt.deal, 'INR')} deal + {formatCurrency(extraTotal, 'INR')} added
+              {taxAmt > 0 ? ` + ${formatCurrency(taxAmt, 'INR')} GST` : ''} = {formatCurrency(grand, 'INR')}.
+            </p>
           </dl>
           {qr ? (
             <div className="mt-3 flex items-center gap-3 rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-3">
@@ -486,6 +701,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </div>
             <button
               type="button"
+              onClick={toggleTts}
+              aria-label={ttsOn ? 'Turn voice replies off' : 'Turn voice replies on'}
+              aria-pressed={ttsOn}
+              className={`min-w-[44px] min-h-[44px] rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${ttsOn ? 'text-emerald-300' : 'text-white/70'}`}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M4 9v6h4l5 4V5L8 9H4Z" fill="currentColor" />
+                {ttsOn ? (
+                  <path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                ) : (
+                  <path d="m16 9 6 6M22 9l-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                )}
+              </svg>
+            </button>
+            <button
+              type="button"
               onClick={closeChat}
               aria-label="Minimize chat"
               className="min-w-[44px] min-h-[44px] rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
@@ -541,15 +772,34 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                     )}
                   </div>
                 ) : (
-                  <p
-                    className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap ${
+                  <div
+                    className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
                       m.role === 'user'
                         ? 'rounded-br-md bg-[#0F766E] text-white'
                         : 'rounded-bl-md bg-white border border-[#E5E3DC] text-[#111315]'
                     }`}
                   >
-                    {m.text}
-                  </p>
+                    <p className="whitespace-pre-wrap">{m.text}</p>
+                    {m.role === 'bot' && (
+                      <button
+                        type="button"
+                        aria-label="Listen to this message"
+                        onClick={() => {
+                          const wasOn = ttsOnRef.current;
+                          ttsOnRef.current = true;
+                          speak(m.text);
+                          ttsOnRef.current = wasOn;
+                        }}
+                        className="mt-1 min-w-[44px] min-h-[44px] -mb-2 inline-flex items-center gap-1 text-[11px] font-bold text-[#0F766E] cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40 rounded-lg"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <path d="M4 9v6h4l5 4V5L8 9H4Z" fill="currentColor" />
+                          <path d="M16 9a4 4 0 0 1 0 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                        </svg>
+                        Listen
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             ))}
@@ -599,10 +849,26 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Type your requirement…"
+              placeholder={listening ? "Listening… speak now" : "Type or speak your requirement…"}
               autoComplete="off"
               className="flex-1 min-h-[48px] rounded-xl border border-[#D8D5CC] px-3.5 text-sm text-[#111315] placeholder:text-[#5C636E] focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30 focus:border-[#0F766E]"
             />
+            <button
+              type="button"
+              onClick={toggleMic}
+              aria-label={listening ? 'Stop voice typing' : 'Voice type your requirement'}
+              aria-pressed={listening}
+              className={`min-w-[48px] min-h-[48px] rounded-xl border flex items-center justify-center transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40 ${
+                listening
+                  ? 'bg-rose-600 border-rose-600 text-white animate-pulse'
+                  : 'bg-white border-[#D8D5CC] text-[#111315] hover:border-[#0F766E]'
+              }`}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
+                <path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+              </svg>
+            </button>
             <button
               type="submit"
               aria-label="Send message"

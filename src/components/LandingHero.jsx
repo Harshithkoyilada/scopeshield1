@@ -79,14 +79,14 @@ export default function LandingHero({ onTryChat }) {
               onClick={onTryChat}
               className="min-h-[48px] px-6 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold shadow-lg shadow-emerald-700/20 transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
             >
-              Try the AI chat
+              Start with AI chat
             </button>
             <button
               type="button"
               onClick={scrollToWorkspace}
-              className="min-h-[48px] px-6 rounded-xl bg-white border border-[#D8D5CC] hover:border-[#111315] text-[#111315] text-sm font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+              className="min-h-[48px] px-2 text-[#0F766E] text-sm font-bold underline underline-offset-4 hover:text-[#115E59] transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30 rounded-lg"
             >
-              Open workspace
+              See sample receipt
             </button>
           </div>
 
@@ -134,15 +134,15 @@ export default function LandingHero({ onTryChat }) {
               </div>
               <div className="border-t border-dashed border-[#D8D5CC]" />
               <div className="flex justify-between gap-4">
-                <dt className="text-[#3F4650]">Extra Instagram reel</dt>
+                <dt className="text-[#3F4650]">Extra Instagram reel<span className="block text-xs text-[#5C636E]">2 hrs × ₹1,000/hr</span></dt>
                 <dd className="font-mono font-semibold text-[#0F766E]">+₹2,000</dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-[#3F4650]">YouTube thumbnail</dt>
+                <dt className="text-[#3F4650]">YouTube thumbnail<span className="block text-xs text-[#5C636E]">1 hr × ₹1,000/hr</span></dt>
                 <dd className="font-mono font-semibold text-[#0F766E]">+₹1,000</dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-[#3F4650]">Spelling fix in reel 1</dt>
+                <dt className="text-[#3F4650]">Spelling fix in reel 1<span className="block text-xs text-[#5C636E]">Covered in revision round</span></dt>
                 <dd className="font-mono font-semibold text-[#5C636E]">Free</dd>
               </div>
               <div className="border-t border-dashed border-[#D8D5CC]" />
