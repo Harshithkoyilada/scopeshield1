@@ -122,6 +122,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const [stage, setStage] = useState(null); // 'needScope' | 'needAsk' | 'needDeal' | null
   const [lastDraft, setLastDraft] = useState(null);
   const [hasReceipt, setHasReceipt] = useState(false);
+  const [showNewDiscussionConfirm, setShowNewDiscussionConfirm] = useState(false);
   const [latestReceipt, setLatestReceipt] = useState(null);
   const [decisions, setDecisions] = useState([]);
   const [discussionId, setDiscussionId] = useState(() => {
@@ -199,14 +200,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     return fresh;
   };
 
-  const handleNewDiscussion = () => {
-    if (latestReceiptRef.current &&
-        !window.confirm('Start a new discussion? Current receipt is archived separately and a fresh receipt starts.')) {
-      return;
-    }
+  const confirmNewDiscussion = () => {
+    setShowNewDiscussionConfirm(false);
     stopSpeaking();
     startFreshDiscussion({ clearMessages: true });
     inputRef.current?.focus();
+  };
+
+  const handleNewDiscussion = () => {
+    // In-page confirm only — no native dialog in the chat flow.
+    if (latestReceiptRef.current) {
+      setShowNewDiscussionConfirm(true);
+      return;
+    }
+    confirmNewDiscussion();
   };
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef(null);
@@ -1376,6 +1383,36 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               New discussion
             </button>
            </div>
+           {showNewDiscussionConfirm && (
+             <div
+               role="alertdialog"
+               aria-label="Start a new discussion?"
+               aria-describedby="new-discussion-confirm-text"
+               className="mx-3.5 mb-3 rounded-2xl bg-white text-[#111315] p-3.5 shadow-lg"
+               onKeyDown={(e) => { if (e.key === 'Escape') setShowNewDiscussionConfirm(false); }}
+             >
+               <p id="new-discussion-confirm-text" className="text-[13px] leading-relaxed">
+                 Start a new discussion? Current receipt is archived separately and a fresh receipt starts.
+               </p>
+               <div className="mt-3 flex flex-col sm:flex-row gap-2">
+                 <button
+                   type="button"
+                   autoFocus
+                   onClick={confirmNewDiscussion}
+                   className="min-h-[44px] flex-1 rounded-full bg-emerald-500 px-4 text-[12px] font-extrabold text-white cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/70"
+                 >
+                   Archive &amp; start fresh
+                 </button>
+                 <button
+                   type="button"
+                   onClick={() => setShowNewDiscussionConfirm(false)}
+                   className="min-h-[44px] flex-1 rounded-full border border-[#D8D5CC] bg-white px-4 text-[12px] font-extrabold text-[#111315] cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-300/70"
+                 >
+                   Cancel
+                 </button>
+               </div>
+             </div>
+           )}
           </div>
 
           <div

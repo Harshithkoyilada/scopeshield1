@@ -56,13 +56,27 @@ export function decodeQuoteFromUrl() {
   }
 }
 
+// Same strict shape as profile validation: local part 2+ chars of
+// letters/digits/._-, handle letters only (no dot = not an email).
+const UPI_ID_RE = /^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/;
+
+export function isValidUpiIdForQr(value) {
+  const s = String(value || '').trim();
+  return UPI_ID_RE.test(s) && !s.split('@')[1].includes('.');
+}
+
 export function buildUpiUri(upiId, payeeName, amount) {
-  const cleanUpi = (upiId || '').trim();
+  const cleanUpi = String(upiId || '').trim();
   const amt = Number(amount);
-  if (!cleanUpi || !cleanUpi.includes('@') || !Number.isFinite(amt) || amt <= 0) return '';
+  if (!isValidUpiIdForQr(cleanUpi) || !Number.isFinite(amt) || amt <= 0) return '';
+  // Amount to paise precision only: round to 2dp, never emit 100.555.
+  // Whole-rupee amounts stay whole (15500, not 15500.00).
+  const rounded = Math.round(amt * 100) / 100;
+  if (rounded <= 0) return '';
+  const amountText = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2);
   return `upi://pay?pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(
     payeeName || 'Freelancer'
-  )}&am=${encodeURIComponent(String(amt))}&cu=INR`;
+  )}&am=${encodeURIComponent(amountText)}&cu=INR`;
 }
 
 // QR is generated locally (qrcode-generator) so the UPI ID, payee and amount

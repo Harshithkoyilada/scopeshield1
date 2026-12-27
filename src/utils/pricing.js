@@ -10,7 +10,10 @@ export function itemPrice(item) {
   // Approval-page extras carry a plain `price`; workspace/chat items carry
   // suggested_price. Both are the single price the user sees.
   const raw = item.suggested_price ?? item.price;
-  return Math.max(0, Number(raw) || 0);
+  // Round each displayed line to a whole rupee FIRST. Totals are sums of
+  // these rounded lines, so equation parts always sum to the shown total
+  // (no ₹333 + ₹333 = ₹667 contradiction).
+  return Math.max(0, Math.round(Number(raw) || 0));
 }
 
 export function priceMathLabel(item, rate, currency = 'INR') {
@@ -48,7 +51,7 @@ export function computeTotals({ deal = 0, items = [], taxRate = 0 } = {}) {
   const extraTotal = extras.reduce((sum, i) => sum + itemPrice(i), 0);
   const rate = Math.max(0, Number(taxRate) || 0);
   const taxAmt = Math.round((extraTotal * rate) / 100);
-  const dealAmt = Math.max(0, Number(deal) || 0);
+  const dealAmt = Math.max(0, Math.round(Number(deal) || 0));
   return {
     extras,
     excluded,
