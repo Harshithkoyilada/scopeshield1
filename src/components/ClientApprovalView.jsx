@@ -2,6 +2,10 @@ import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
 import { buildUpiQrDataUrl } from '../utils/shareQuote';
 import { computeTotals, priceMathLabel, addedScopeEquation, taxLabel } from '../utils/pricing';
+import {
+  advanceFor, advanceLabel, gateKey, gateStatusLabel,
+  loadGateStore, saveGateStore, getGateEntry, setGateStatus,
+} from '../utils/advance';
 
 export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const [signMode, setSignMode] = useState('type'); // 'type' | 'draw'
@@ -26,10 +30,28 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
     taxRate,
   });
   const quoteNo = quoteData.quoteNo || 'SS-104';
+  const advancePct = quoteData.advancePct === undefined ? 50 : Number(quoteData.advancePct) || 0;
+  const advanceAmount =
+    quoteData.advanceAmount === undefined || quoteData.advanceAmount === null
+      ? advanceFor(grandTotal, advancePct)
+      : Math.max(0, Number(quoteData.advanceAmount) || 0);
+  const thisGateKey = gateKey({ quoteNo, clientName: quoteData.clientName, total: grandTotal });
+  const [gateStore, setGateStore] = useState(loadGateStore);
+  const gateEntry = getGateEntry(gateStore, thisGateKey);
+  const gateStatus = approvedAt && gateEntry.status === 'awaiting_approval'
+    ? 'approved_advance_pending'
+    : gateEntry.status;
 
+  const updateGate = (status, meta = {}) => {
+    const next = setGateStatus(gateStore, thisGateKey, status, meta);
+    setGateStore(next);
+    saveGateStore(next);
+  };
+
+  // QR is for the ADVANCE to start work, not the full total.
   const qrUrl =
     currency === 'INR'
-      ? buildUpiQrDataUrl(quoteData.paymentInfo, quoteData.freelancerName, grandTotal)
+      ? buildUpiQrDataUrl(quoteData.paymentInfo, quoteData.freelancerName, advanceAmount)
       : '';
 
   const canSign = signMode === 'type' ? typedSignature.trim().length >= 2 : hasDrawn;
@@ -111,12 +133,15 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
       hour12: true,
     });
     setApprovedAt(stamp);
-    onToast?.(`Countersigned #${quoteNo} for ${formatCurrency(grandTotal, currency)}`);
+    updateGate('approved_advance_pending', { approvedAt: new Date().toISOString() });
+    onToast?.(`Countersigned #${quoteNo} — advance ${formatCurrency(advanceAmount, currency)} pending`);
   };
 
   const approvalMessage = `Countersigned Change-Order #${quoteNo} (${quoteData.projectTitle}) — Signed by ${
     typedSignature.trim() || quoteData.clientName || 'Client'
-  } on ${approvedAt}. Updated Total: ${formatCurrency(grandTotal, currency)}. Approved to proceed.`;
+  } on ${approvedAt}. Updated Total: ${formatCurrency(grandTotal, currency)}. Advance to start: ${formatCurrency(advanceAmount, currency)} (${advanceLabel(grandTotal, advancePct, currency)}).${
+    gateStatus === 'advance_confirmed' ? ' Advance confirmed — work unlocked.' : ' Approved to proceed after advance.'
+  }`;
 
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(approvalMessage)}`;
 
@@ -217,12 +242,57 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 {formatCurrency(grandTotal, currency)}
               </span>
             </div>
+            <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-4 py-3 space-y-1">
+              <div className="flex justify-between font-bold text-[#065F46]">
+                <span>Advance to start ({advancePct}%)</span>
+                <span className="font-mono">{formatCurrency(advanceAmount, currency)}</span>
+              </div>
+              <p className="text-[11px] text-[#047857]">
+                {advanceLabel(grandTotal, advancePct, currency)}. Work starts after approval and
+                advance confirmation.
+              </p>
+            </div>
+            <div className="space-y-2 no-print">
+              <ol className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                {['Awaiting approval', 'Approved, advance pending', 'Advance confirmed, work unlocked'].map((label, idx) => (
+                  <li
+                    key={label}
+                    className={`px-2 py-1 rounded-md border ${
+                      idx <= ['awaiting_approval', 'approved_advance_pending', 'advance_confirmed'].indexOf(gateStatus)
+                        ? 'bg-[#111315] text-white border-[#111315]'
+                        : 'bg-[#F7F6F2] text-[#5C636E] border-[#E5E3DC]'
+                    }`}
+                  >
+                    {idx + 1}. {label}
+                  </li>
+                ))}
+              </ol>
+              <p className="text-[11px] text-[#5C636E]">
+                Status: {gateStatusLabel(gateStatus)}. Manual confirmation — ScopeShield doesn't
+                verify UPI payments yet.
+              </p>
+              {gateStatus === 'approved_advance_pending' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateGate('advance_confirmed', { confirmedAt: new Date().toISOString() });
+                    onToast?.('Advance confirmed — work unlocked');
+                  }}
+                  className="min-h-[44px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold px-4 transition"
+                >
+                  I received the advance
+                </button>
+              )}
+              {gateStatus === 'advance_confirmed' && (
+                <p className="text-xs font-bold text-[#065F46]">Advance confirmed — work unlocked.</p>
+              )}
+            </div>
           </div>
 
           {currency === 'INR' && !qrUrl && (
             <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 text-xs text-[#5C636E]">
               No UPI ID was included in this quote, so there is no payment QR. Ask your freelancer
-              for their UPI ID to pay {formatCurrency(grandTotal, currency)}.
+              for their UPI ID to pay the advance {formatCurrency(advanceAmount, currency)}.
             </div>
           )}
 
@@ -235,13 +305,14 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               />
               <div className="space-y-1">
                 <div className="text-xs font-bold uppercase tracking-wider text-[#111315]">
-                  Scan to pay via UPI
+                  Scan to pay advance via UPI
                 </div>
                 <div className="font-mono text-sm font-semibold text-[#0F766E]">
                   {quoteData.paymentInfo}
                 </div>
                 <p className="text-xs text-[#5C636E]">
-                  Pre-filled with {formatCurrency(grandTotal, currency)}.
+                  Pre-filled with advance {formatCurrency(advanceAmount, currency)} (
+                  {advanceLabel(grandTotal, advancePct, currency)}).
                 </p>
               </div>
             </div>

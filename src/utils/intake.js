@@ -154,3 +154,138 @@ export function parseBareAmount(text) {
   const m = t.match(AMOUNT_RE);
   return m ? amountValue(m[1], m[2]) : null;
 }
+
+// --- Deterministic state merge + audit gating ------------------------------
+// The LLM must never gate a complete requirement behind questions. These
+// pure helpers let the frontend parse every message, merge known fields
+// (never clearing them), and decide audit-vs-chat without the model.
+
+// Strip "My UPI is x@bank" / rate clauses from an extracted ask/scope so
+// the auditor sees only the client's actual request.
+export function stripFieldClauses(text) {
+  if (!text) return text;
+  return String(text)
+    .replace(/[.,;]?\s*(?:my\s+)?upi(?:\s+id)?\s*(?:is|:)?\s*[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}/gi, '')
+    .replace(/[.,;]?\s*(?:my\s+)?rate\s*(?:is|:)?\s*(?:₹|rs\.?|inr)?\s*\d[\d,]*(?:\.\d+)?\s*k?\s*(?:\/\s*hr|per\s+hour)?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[\s,;.]+$/, '')
+    .trim();
+}
+
+// Merge parsed/LLM fields into draft state. Non-empty values win; a field
+// already known is NEVER cleared by an empty/missing extraction.
+export function mergeIntakeState(state = {}, fields = {}) {
+  const next = { ...state };
+  const deal = fields.deal ?? fields.dealAmount;
+  const rate = fields.rate ?? fields.hourlyRate;
+  const upiId = fields.upiId ?? fields.upi;
+  const scope = fields.scope ?? fields.originalScope;
+  const chat = fields.chat ?? fields.clientAsk ?? fields.clientChat;
+  if (Number(deal) > 0) next.deal = Number(deal);
+  if (Number(rate) > 0) next.rate = Number(rate);
+  if (upiId) next.upiId = upiId;
+  if (scope) next.scope = stripFieldClauses(scope);
+  if (chat) next.chat = stripFieldClauses(chat);
+  if (fields.clientName) next.clientName = fields.clientName;
+  return next;
+}
+
+export function isRequirementComplete(state = {}) {
+  return Boolean(
+    Number(state.deal) > 0 &&
+      state.scope &&
+      scopeHasDeliverable(state.scope) &&
+      state.chat
+  );
+}
+
+// Audit straight away when a requirement is complete and this message is
+// the requirement itself or a follow-up value completing it. Questions
+// after a receipt ("what is the client asking now?") must NOT re-audit.
+export function shouldAudit(state = {}, message = '') {
+  if (!isRequirementComplete(state)) return false;
+  if (state.stage) return true; // answering a pending intake question
+  const text = String(message || '');
+  const parsed = parseRequirement(text);
+  if (parsed.clientChat || parsed.originalScope || parsed.dealAmount) return true;
+  const valueOnly =
+    parseBareAmount(text) !== null ||
+    Boolean(parsed.upiId) ||
+    parsed.hourlyRate !== null;
+  if (valueOnly && !state.hasReceipt) return true;
+  return false;
+}
+
+const KNOWN_FIELD_QUESTIONS = [
+  {
+    key: 'upiId',
+    test: /\bupi\b/i,
+    label: (s) => `your UPI ID (${s.upiId})`,
+  },
+  {
+    key: 'rate',
+    test: /\brate\b|per hour|\/hr/i,
+    label: (s) => `your rate (₹${Number(s.rate).toLocaleString('en-IN')}/hr)`,
+  },
+  {
+    key: 'deal',
+    test: /\bdeal amount\b|\boriginal deal\b/i,
+    label: (s) => `the deal amount (₹${Number(s.deal).toLocaleString('en-IN')})`,
+  },
+  {
+    key: 'scope',
+    test: /originally agreed|original scope/i,
+    label: () => 'the original scope',
+  },
+];
+
+// Frontend guard: if the model asks for a field already in state, drop
+// that question sentence and state the known value instead.
+export function guardReplyAgainstKnownFields(reply, state = {}) {
+  const text = String(reply || '');
+  if (!text.includes('?')) return text;
+  const known = KNOWN_FIELD_QUESTIONS.filter((f) => state[f.key]);
+  if (!known.length) return text;
+  const sentences = text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text];
+  const dropped = [];
+  const kept = sentences.filter((sentence) => {
+    if (!sentence.includes('?')) return true;
+    const hit = known.find((f) => f.test.test(sentence));
+    if (hit) {
+      dropped.push(hit);
+      return false;
+    }
+    return true;
+  });
+  if (!dropped.length) return text;
+  const labels = [...new Set(dropped.map((f) => f.label(state)))].join(' and ');
+  const base = kept.join('').trim();
+  const correction = `I already have ${labels} — no need to repeat it.`;
+  return base ? `${base} ${correction}` : correction;
+}
+
+// Fuzzy item match: "thumbnail" -> "Thumbnail design", token overlap wins.
+export function findFuzzyItem(items = [], needle = '') {
+  const n = String(needle || '').toLowerCase().trim();
+  if (!n) return null;
+  const candidates = items.filter((i) => i && i.category !== 'in_scope');
+  const exact = candidates.find(
+    (i) =>
+      i.title.toLowerCase().includes(n) || n.includes(i.title.toLowerCase())
+  );
+  if (exact) return exact;
+  const tokens = n.split(/[^a-z0-9]+/).filter((t) => t.length > 2);
+  let best = null;
+  let bestScore = 0;
+  for (const item of candidates) {
+    const titleTokens = item.title.toLowerCase().split(/[^a-z0-9]+/);
+    const score = tokens.filter((t) =>
+      titleTokens.some((tt) => tt.includes(t) || t.includes(tt))
+    ).length;
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+  return bestScore > 0 ? best : null;
+}

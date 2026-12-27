@@ -5,6 +5,14 @@ import ClientApprovalView from './components/ClientApprovalView';
 import LandingHero from './components/LandingHero';
 import ChatBubble from './components/ChatBubble';
 import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './utils/pricing';
+import {
+  loadMemory, saveMemory, recordAudit, deleteClient, listClientSummaries, setMemoryAuditStatus,
+} from './utils/scopeMemory';
+import {
+  ADVANCE_PCT, advanceFor, advanceLabel, gateKey, gateStatusLabel,
+  loadGateStore, saveGateStore, getGateEntry, setGateStatus,
+} from './utils/advance';
+import { downloadReceiptImage, shareReceiptWhatsApp } from './utils/receipt';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -284,6 +292,10 @@ export default function App() {
   const [auditError, setAuditError] = useState('');
   const [auditModeBadge, setAuditModeBadge] = useState('Demo preset');
 
+  const [scopeMemory, setScopeMemory] = useState(loadMemory);
+  const scopeMemoryRef = useRef(scopeMemory);
+  scopeMemoryRef.current = scopeMemory;
+  const [gateStore, setGateStore] = useState(loadGateStore);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [history, setHistory] = useState(loadHistory);
@@ -344,10 +356,54 @@ export default function App() {
     return evaluateReplyLive(customReplyText, grandFormatted);
   }, [replyEdited, customReplyText, grandFormatted, replyAudit, autoFixBadge]);
 
+  const advanceAmount = advanceFor(grandTotal, ADVANCE_PCT);
+  const currentGateKey = gateKey({ quoteNo: form.quoteNo, clientName: form.clientName, total: grandTotal });
+  const gateEntry = getGateEntry(gateStore, currentGateKey);
   const qrUrl = useMemo(() => {
     if (form.currency !== 'INR') return '';
-    return buildUpiQrDataUrl(paymentInfo, form.freelancerName, grandTotal);
-  }, [paymentInfo, form.freelancerName, grandTotal, form.currency]);
+    return buildUpiQrDataUrl(paymentInfo, form.freelancerName, advanceAmount);
+  }, [paymentInfo, form.freelancerName, advanceAmount, form.currency]);
+
+  const updateGate = (status) => {
+    const next = setGateStatus(gateStore, currentGateKey, status, {
+      approvedAt: status !== 'awaiting_approval' ? new Date().toISOString() : '',
+      confirmedAt: status === 'advance_confirmed' ? new Date().toISOString() : '',
+    });
+    setGateStore(next);
+    saveGateStore(next);
+    const memNext = setMemoryAuditStatus(scopeMemoryRef.current, form.clientName, null, status);
+    scopeMemoryRef.current = memNext;
+    setScopeMemory(memNext);
+    saveMemory(memNext);
+    showToast(gateStatusLabel(status));
+  };
+
+  // Scope Memory recording: only completed audit runs, deduped by audit id
+  // inside recordAudit so chat sync / price edits never double-count.
+  const recordScopeMemory = ({ auditId, clientName, deal, items: auditItems, taxRate: tr, sample, lastAsk }) => {
+    const totals = computeTotals({ deal, items: auditItems, taxRate: tr });
+    const result = recordAudit(scopeMemoryRef.current, {
+      id: auditId || `ws-${Date.now()}`,
+      clientName,
+      date: new Date().toISOString(),
+      deal,
+      addedScope: totals.extraTotal,
+      total: totals.grand,
+      items: (auditItems || []).map((i) => ({
+        title: i.title,
+        price: itemPrice(i),
+        category: i.category,
+        included: i.included !== false,
+      })),
+      status: 'awaiting_approval',
+      sample: Boolean(sample),
+      lastAsk: lastAsk || '',
+    });
+    scopeMemoryRef.current = result.memory;
+    setScopeMemory(result.memory);
+    saveMemory(result.memory);
+    return result.summary;
+  };
 
   const segments = useMemo(
     () => buildAnnotatedSegments(form.clientChat, items),
@@ -685,6 +741,16 @@ export default function App() {
         setItems(data.items);
         if (data.items.length === 0) {
           setAuditError('Audit ran but found no distinct client requests in that chat.');
+        } else {
+          recordScopeMemory({
+            auditId: `ws-${Date.now()}`,
+            clientName: form.clientName,
+            deal: form.originalDeal,
+            items: data.items,
+            taxRate,
+            sample: auditModeBadge === 'Demo preset',
+            lastAsk: form.clientChat,
+          });
         }
       }
       if (data.warning) showToast(data.warning);
@@ -756,6 +822,8 @@ export default function App() {
     pricingMode,
     taxRate,
     paymentInfo,
+    advancePct: ADVANCE_PCT,
+    advanceAmount,
     extras: extras.map((e) => ({
       title: e.title,
       hours: e.estimated_hours,
@@ -792,6 +860,38 @@ export default function App() {
     }
   };
 
+  const workspaceReceiptData = () => ({
+    clientName: form.clientName,
+    freelancerName: form.freelancerName,
+    quoteNo: form.quoteNo,
+    date: today,
+    deal: form.originalDeal,
+    items,
+    rate: form.hourlyRate,
+    taxRate,
+    upiId: paymentInfo,
+    currency: form.currency,
+    advancePct: ADVANCE_PCT,
+  });
+
+  const handleReceiptImage = async () => {
+    try {
+      showToast(await downloadReceiptImage(workspaceReceiptData()));
+    } catch {
+      showToast('Receipt image could not be created in this browser.');
+    }
+  };
+
+  const handleReceiptWhatsApp = async () => {
+    try {
+      showToast(
+        await shareReceiptWhatsApp(workspaceReceiptData(), encodeQuoteToUrl(buildSharePayload()))
+      );
+    } catch {
+      showToast('WhatsApp share could not open here. Download the receipt image instead.');
+    }
+  };
+
   // Chat bubble audit -> workspace sync. Additive: same state setters the
   // workspace audit uses, so invoice/reply/approval stay consistent.
   const handleChatAuditSync = (r) => {
@@ -815,6 +915,18 @@ export default function App() {
     setAuditError('');
     setAuditModeBadge(r.provider === 'nvidia' ? 'NVIDIA live' : 'Gemini 2.5 live');
     setLeftMode('redline');
+    if (Array.isArray(r.items) && r.items.length > 0) {
+      return recordScopeMemory({
+        auditId: r.auditId,
+        clientName: r.clientName || form.clientName,
+        deal: r.deal,
+        items: r.items,
+        taxRate,
+        sample: false,
+        lastAsk: r.chat,
+      });
+    }
+    return null;
   };
 
   const handlePaperMove = (e) => {
@@ -842,9 +954,13 @@ export default function App() {
             sharedQuote
               ? () => {
                   window.history.replaceState({}, '', window.location.pathname);
+                  setGateStore(loadGateStore());
                   setClientPreviewOpen(false);
                 }
-              : () => setClientPreviewOpen(false)
+              : () => {
+                  setGateStore(loadGateStore());
+                  setClientPreviewOpen(false);
+                }
           }
           onToast={showToast}
         />
@@ -1556,6 +1672,9 @@ export default function App() {
                         {paymentInfo.trim() ? (
                           <div className="font-mono text-[#111315] font-semibold">
                             UPI: {paymentInfo}
+                            <span className="block font-sans font-medium text-[#5C636E]">
+                              QR pre-filled with advance {formatCurrency(advanceAmount, form.currency)}
+                            </span>
                           </div>
                         ) : (
                           form.currency === 'INR' && (
@@ -1591,6 +1710,15 @@ export default function App() {
                       <div className="pt-2 border-t border-[#E5E3DC] flex justify-between text-base font-bold text-[#111315]">
                         <span>Updated Total</span>
                         <span className="font-mono">{grandFormatted}</span>
+                      </div>
+                      <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-2.5 py-2 space-y-0.5">
+                        <div className="flex justify-between font-bold text-[#065F46]">
+                          <span>Advance to start ({ADVANCE_PCT}%)</span>
+                          <span className="font-mono">{formatCurrency(advanceAmount, form.currency)}</span>
+                        </div>
+                        <div className="text-[11px] text-[#047857]">
+                          {advanceLabel(grandTotal, ADVANCE_PCT, form.currency)}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1719,6 +1847,53 @@ export default function App() {
                 Client approval page is what your client sees from the approval link — they sign
                 there, you get the confirmation text back.
               </p>
+              <div className="rounded-xl bg-white border border-[#E5E3DC] p-4 space-y-2.5 no-print">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-[#111315]">Advance gate</span>
+                  <span className="text-[11px] font-mono px-2 py-1 rounded-md bg-[#F0FDF4] border border-[#BBF7D0] text-[#065F46]">
+                    {gateStatusLabel(gateEntry.status)}
+                  </span>
+                </div>
+                <ol className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                  {['Awaiting approval', 'Approved, advance pending', 'Advance confirmed, work unlocked'].map((label, idx) => (
+                    <li
+                      key={label}
+                      className={`px-2 py-1 rounded-md border ${
+                        idx <= ['awaiting_approval', 'approved_advance_pending', 'advance_confirmed'].indexOf(gateEntry.status)
+                          ? 'bg-[#111315] text-white border-[#111315]'
+                          : 'bg-[#F7F6F2] text-[#5C636E] border-[#E5E3DC]'
+                      }`}
+                    >
+                      {idx + 1}. {label}
+                    </li>
+                  ))}
+                </ol>
+                <p className="text-[11px] text-[#5C636E]">
+                  Advance {formatCurrency(advanceAmount, form.currency)} ({advanceLabel(grandTotal, ADVANCE_PCT, form.currency)}).
+                  Manual confirmation — ScopeShield doesn't verify UPI payments yet.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {gateEntry.status === 'awaiting_approval' && (
+                    <button
+                      onClick={() => updateGate('approved_advance_pending')}
+                      className="min-h-[44px] rounded-xl bg-[#111315] hover:bg-[#23272B] text-white text-xs font-bold px-4 transition"
+                    >
+                      Mark client approved
+                    </button>
+                  )}
+                  {gateEntry.status === 'approved_advance_pending' && (
+                    <button
+                      onClick={() => updateGate('advance_confirmed')}
+                      className="min-h-[44px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold px-4 transition"
+                    >
+                      I received the advance
+                    </button>
+                  )}
+                  {gateEntry.status === 'advance_confirmed' && (
+                    <span className="text-xs font-bold text-[#065F46]">Work unlocked — start the extra work.</span>
+                  )}
+                </div>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 no-print">
                 <button
                   onClick={handlePrintPdf}
@@ -1738,11 +1913,88 @@ export default function App() {
                 >
                   Client approval page (preview)
                 </button>
+                <button
+                  onClick={handleReceiptImage}
+                  className="rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition"
+                >
+                  Download receipt image
+                </button>
+                <button
+                  onClick={handleReceiptWhatsApp}
+                  className="rounded-xl bg-[#128C4A] hover:bg-[#0E733D] text-white font-semibold text-xs py-3 px-4 transition"
+                >
+                  Share on WhatsApp
+                </button>
               </div>
               </>
             )}
           </section>
         </div>
+
+        {/* Scope Memory: local-only per-client extra-work history */}
+        <section className="mt-6 rounded-2xl bg-white border border-[#E5E3DC] p-5 space-y-3 no-print" aria-label="Scope Memory">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-sm font-bold text-[#111315]">Scope Memory</h2>
+            <span className="text-[11px] font-mono px-2 py-1 rounded-md bg-[#F7F6F2] border border-[#E5E3DC] text-[#5C636E]">
+              Saved on this device
+            </span>
+          </div>
+          <p className="text-xs text-[#5C636E]">
+            Extra work priced is the added-scope amount from your audits — not cash received.
+            Cash counts only when you confirm an advance above.
+          </p>
+          {listClientSummaries(scopeMemory).length === 0 ? (
+            <p className="text-xs text-[#5C636E] py-4 text-center">
+              No clients yet — run an audit and it will be remembered here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {listClientSummaries(scopeMemory).map((c) => (
+                <article key={c.key} className="rounded-xl border border-[#E5E3DC] bg-[#FAF9F6] p-4 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#111315]">
+                      {c.name}
+                      {c.sampleAudits > 0 && (
+                        <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#EFEDE6] text-[#5C636E]">
+                          includes sample
+                        </span>
+                      )}
+                    </h3>
+                    <button
+                      onClick={() => {
+                        if (window.confirm(`Delete Scope Memory for ${c.name}? This only removes it from this device.`)) {
+                          const next = deleteClient(scopeMemoryRef.current, c.name);
+                          scopeMemoryRef.current = next;
+                          setScopeMemory(next);
+                          saveMemory(next);
+                          showToast(`Deleted Scope Memory for ${c.name}`);
+                        }
+                      }}
+                      className="min-h-[44px] text-[11px] font-bold text-rose-700 hover:underline shrink-0"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                  <p className="text-xs text-[#3F4650]">
+                    <strong>{c.extrasCount}</strong> extra asks priced ·{' '}
+                    <strong className="text-[#0F766E]">{formatCurrency(c.extraWorkPriced, 'INR')}</strong>{' '}
+                    extra work priced
+                  </p>
+                  <p className="text-[11px] text-[#5C636E]">
+                    {c.audits} audit{c.audits === 1 ? '' : 's'} · {c.advanceConfirmedAudits} advance
+                    {c.advanceConfirmedAudits === 1 ? '' : 's'} confirmed
+                  </p>
+                  {c.lastAsk && (
+                    <p className="text-[11px] text-[#5C636E] line-clamp-2">Last ask: {c.lastAsk}</p>
+                  )}
+                  <p className="text-[11px] font-mono text-[#5C636E]">
+                    Last: {new Date(c.lastDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                  </p>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
       </main>
 
       {toast && (
@@ -1764,6 +2016,13 @@ export default function App() {
           projectTitle: form.projectTitle,
           taxRate,
           pricingMode,
+          scopeMemory,
+          gateStatus: gateEntry.status,
+          items,
+          deal: form.originalDeal,
+          rate: form.hourlyRate,
+          scope: form.originalScope,
+          chat: form.clientChat,
         }}
         onAuditSync={handleChatAuditSync}
         onUpiChange={setPaymentInfo}

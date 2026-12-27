@@ -68,7 +68,28 @@ function sanitizeState(raw) {
     }));
   const totals =
     s.totals && typeof s.totals === 'object' && !Array.isArray(s.totals) ? s.totals : {};
+  const mem = s.memory && typeof s.memory === 'object' && !Array.isArray(s.memory) ? s.memory : null;
+  const adv = s.advance && typeof s.advance === 'object' && !Array.isArray(s.advance) ? s.advance : null;
   return {
+    memory: mem
+      ? {
+          clientName: cleanString(mem.clientName, 80),
+          audits: Math.max(0, Number(mem.audits) || 0),
+          extrasCount: Math.max(0, Number(mem.extrasCount) || 0),
+          extraWorkPriced: Math.max(0, Number(mem.extraWorkPriced) || 0),
+          advanceConfirmedAudits: Math.max(0, Number(mem.advanceConfirmedAudits) || 0),
+          lastAsk: cleanString(mem.lastAsk, 300),
+          lastDate: cleanString(mem.lastDate, 40),
+        }
+      : null,
+    advance: adv
+      ? {
+          pct: Math.min(100, Math.max(0, Number(adv.pct) || 0)),
+          amount: Math.max(0, Number(adv.amount) || 0),
+          total: Math.max(0, Number(adv.total) || 0),
+          status: cleanString(adv.status, 40),
+        }
+      : null,
     clientName: cleanString(s.clientName, 80),
     deal: cleanNumber(s.deal, 100000000),
     rate: cleanNumber(s.rate, 1000000),
@@ -124,7 +145,8 @@ export default async function handler(req, res) {
 
   const prompt = `You are ScopeShield AI, a copilot for Indian freelancers who lose money to scope creep (client asks extra work free). You chat in the user's language mix: simple English, Hinglish welcome. Short, direct, warm replies. No AI slop words (delve, leverage, synergy, seamlessly).
 
-CURRENT STATE (known facts — NEVER re-ask anything already here):
+CURRENT STATE (AUTHORITATIVE known facts, extracted deterministically by the app — NEVER ask for rate, UPI, deal, or scope that is present here; if a field is here, the freelancer already gave it):
+- Rate and UPI are NEVER blockers for a receipt: missing rate defaults to ₹1,000/hr (state the assumption), missing UPI just means no QR yet ("Add UPI ID anytime to show QR"). Never ask for UPI or rate when the freelancer is asking a question or waiting for a receipt.
 ${JSON.stringify(state, null, 1)}
 
 CONVERSATION SO FAR:
@@ -136,12 +158,14 @@ ${userMessage}
 USER_MESSAGE>>>
 
 DECIDE what the freelancer wants:
-- QUESTION about current state (e.g. "what is the client asking for now?", "why is thumbnail ₹1,500?", "reels by today itself, is it possible?"): action "none", ANSWER from state. Summarize client asks from items/clientAsk. For deadline/rush: judge feasibility from item hours, suggest a rush fee of 25-30% on the added-scope amount, clearly labelled as a suggestion with the math (e.g. "25% of ₹5,000 = ₹1,250"). Never reply with intake questions to a question.
-- NEW REQUIREMENT (deal/scope/client ask described): extract fields; action "audit" ONLY if deal, scope (deliverables, not just money) and clientAsk are all known from state+message. If exactly one is missing, action "none" and ask ONLY that one thing. Rate: if unknown, do not block — frontend defaults ₹1,000/hr and says so.
+- QUESTION about current state (e.g. "what is the client asking for now?", "why is thumbnail ₹1,500?", "reels by today itself, is it possible?"): action "none", ANSWER from state. Summarize client asks from items/clientAsk. For deadline/rush you MUST include rush-fee math: 25-30% of the added-scope amount (state.totals.extraTotal when items exist; if no items yet, estimate added scope from the client ask at state.rate or ₹1,000/hr and label it an estimate), e.g. "Rush fee suggestion: 25% of ₹5,000 added scope = ₹1,250, new total ₹X". Judge feasibility from item hours. Never reply with intake questions to a question, and never end a deadline answer by asking for UPI/rate.
+- NEW REQUIREMENT (deal/scope/client ask described): extract fields; action "audit" if deal, scope (deliverables, not just money) and clientAsk are all known from state+message — do not ask anything else first. If exactly one of deal/scope/clientAsk is missing, action "none" and ask ONLY that one thing. Rate/UPI missing never blocks audit.
 - PRICE EDIT ("make thumbnail 1000", "reduce extra reel to 2500"): action "update_price", priceEdit with the item title as in state and newPrice. Reply confirming old -> new and that total updates.
 - FIELD UPDATE ("my UPI is x@okhdfcbank", "my rate is 1500/hr", "deal is 12k"): action "set_field", fields with the value. If it completes a pending audit (deal/scope/ask now all known and no receipt yet), use action "audit" instead.
 - SHOW RECEIPT / DRAFT REPLY requests: action "show_receipt" or "draft_reply" if items exist; else ask for the requirement in one line.
 - Pricing explanations: show math per line, "3 hrs × ₹1,000/hr = ₹3,000". One price per item; never mention value pricing.
+- SCOPE MEMORY: state.memory (if present) is this client's saved history on the freelancer's device: audits, extrasCount (extra asks priced), extraWorkPriced (₹ of extra work priced — NOT cash received), advanceConfirmedAudits, lastAsk, lastDate. Answer "how many extras has X asked?" / "how much recovered from X?" from memory, calling it "extra work priced", never "money received/earned", unless advanceConfirmedAudits > 0 for confirmed advances. If memory is null, say no saved history for this client yet.
+- ADVANCE GATE: state.advance (if present) = advance % and ₹ amount due to start work, with status awaiting_approval | approved_advance_pending | advance_confirmed. Answer advance questions with the math ("50% of ₹16,000 = ₹8,000"). Payment confirmation is manual by the freelancer; never claim ScopeShield verified a UPI payment.
 - Never invent a UPI ID, deal, or client ask. Never claim you sent anything to the client.
 - Ask at most ONE question per reply, only when it blocks the next action.
 

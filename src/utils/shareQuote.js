@@ -39,7 +39,18 @@ export function decodeQuoteFromUrl() {
       ...e,
       price: Math.max(0, Number(e.price) || 0),
     }));
-    return { ...parsed, extras };
+    // Advance gate fields; older links without them default to 50%.
+    const rawPct = Number(parsed.advancePct);
+    const advancePct =
+      parsed.advancePct === undefined || !Number.isFinite(rawPct)
+        ? 50
+        : Math.min(100, Math.max(0, rawPct));
+    const rawAdvance = Number(parsed.advanceAmount);
+    const advanceAmount =
+      parsed.advanceAmount === undefined || !Number.isFinite(rawAdvance) || rawAdvance < 0
+        ? null
+        : Math.round(rawAdvance);
+    return { ...parsed, extras, advancePct, advanceAmount };
   } catch {
     return null;
   }

@@ -1,9 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatCurrency } from '../data/presets';
 import { encodeQuoteToUrl, buildUpiQrDataUrl } from '../utils/shareQuote';
-import { parseRequirement, parseBareAmount, parseUpiId, scopeHasDeliverable } from '../utils/intake';
+import {
+  parseRequirement, parseBareAmount, parseUpiId, scopeHasDeliverable,
+  mergeIntakeState, shouldAudit, guardReplyAgainstKnownFields, findFuzzyItem,
+} from '../utils/intake';
 import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from '../utils/pricing';
 import { toSpokenText, spokenReceiptSummary } from '../utils/speech';
+import { advanceFor, advanceLabel, ADVANCE_PCT } from '../utils/advance';
+import { memorySummaryForChat } from '../utils/scopeMemory';
+import { downloadReceiptImage, shareReceiptWhatsApp } from '../utils/receipt';
 
 const GREETING =
   'Hi! How can I help you? Tell me your deal and what the client asked for.';
@@ -217,6 +223,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       }
       const items = Array.isArray(data.items) ? data.items : [];
       const receipt = {
+        auditId: d.auditId || `chat-${Date.now()}`, 
         deal: d.deal,
         rate: d.rate,
         clientName: d.clientName || workspace.clientName,
@@ -241,10 +248,11 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         botSay(
           receipt.upiId
             ? 'Receipt ready. Copy the approval link or draft the reply — nothing sends without your tap.'
-            : 'Receipt ready. Add your UPI ID here (e.g. yourname@okhdfcbank) and I will put the payment QR on it.'
+            : 'Receipt ready. Add UPI ID anytime to show QR (e.g. yourname@okhdfcbank).'
         );
       }
-      onAuditSync?.({
+      const memorySummary = onAuditSync?.({
+        auditId: receipt.auditId,
         deal: d.deal,
         rate: d.rate,
         clientName: receipt.clientName,
@@ -256,6 +264,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         replyAudit: data.reply_audit,
         provider: data.provider,
       });
+      if (items.length > 0 && memorySummary) {
+        botSay(
+          memorySummary.audits >= 2
+            ? `Scope Memory: this is ${receipt.clientName}'s extra ask #${memorySummary.extrasCount} — ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far (saved on this device).`
+            : `Saved to Scope Memory for ${receipt.clientName} on this device — ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far.`
+        );
+      }
     } catch (err) {
       push({
         role: 'bot',
@@ -306,32 +321,41 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   // questions get answered from memory instead of restarting intake.
   // The rule-based intake parser below is only an offline/error fallback.
 
-  const chatState = () => {
+  const chatState = (draftOverride) => {
     const r = latestReceipt;
-    const totals = r ? receiptTotals(r) : null;
+    const d = draftOverride || draft;
+    const totals = r
+      ? receiptTotals(r)
+      : workspace.items?.length
+        ? computeTotals({ deal: d.deal || workspace.deal || 0, items: workspace.items, taxRate: workspace.taxRate })
+        : null;
+    const clientForMemory = r?.clientName || d.clientName || workspace.clientName || '';
     return {
-      clientName: r?.clientName || draft.clientName || workspace.clientName || '',
-      deal: r?.deal || draft.deal || null,
-      rate: r?.rate || draft.rate || null,
-      upi: r?.upiId || draft.upiId || workspace.upiId || null,
-      scope: r?.scope || draft.scope || '',
-      clientAsk: r?.chat || draft.chat || '',
-      items: r?.items || [],
+      memory: workspace.scopeMemory
+        ? memorySummaryForChat(workspace.scopeMemory, clientForMemory)
+        : null,
+      advance: totals
+        ? {
+            pct: ADVANCE_PCT,
+            amount: advanceFor(totals.grand, ADVANCE_PCT),
+            total: totals.grand,
+            status: workspace.gateStatus || 'awaiting_approval',
+          }
+        : null,
+      clientName: r?.clientName || d.clientName || workspace.clientName || '',
+      deal: r?.deal || d.deal || null,
+      rate: r?.rate || d.rate || null,
+      upi: r?.upiId || d.upiId || workspace.upiId || null,
+      scope: r?.scope || d.scope || '',
+      clientAsk: r?.chat || d.chat || '',
+      items: r?.items || workspace.items || [],
       totals: totals
         ? { extraTotal: totals.extraTotal, taxAmt: totals.taxAmt, grand: totals.grand }
         : { extraTotal: 0, taxAmt: 0, grand: 0 },
     };
   };
 
-  const mergeFields = (base, fields = {}) => ({
-    ...base,
-    ...(fields.deal ? { deal: fields.deal } : {}),
-    ...(fields.rate ? { rate: fields.rate } : {}),
-    ...(fields.upi ? { upiId: fields.upi } : {}),
-    ...(fields.scope ? { scope: fields.scope } : {}),
-    ...(fields.clientAsk ? { chat: fields.clientAsk } : {}),
-    ...(fields.clientName ? { clientName: fields.clientName } : {}),
-  });
+  const mergeFields = (base, fields = {}) => mergeIntakeState(base, fields);
 
   const applyUpi = (upiId) => {
     setMessages((prev) =>
@@ -345,25 +369,42 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const applyPriceEdit = (priceEdit) => {
-    if (!latestReceipt || !priceEdit) return false;
-    const needle = priceEdit.itemTitleMatch.toLowerCase();
-    const target = latestReceipt.items.find(
-      (i) =>
-        i.category !== 'in_scope' &&
-        (i.title.toLowerCase().includes(needle) || needle.includes(i.title.toLowerCase()))
-    );
+    if (!priceEdit) return false;
+    const baseReceipt =
+      latestReceipt ||
+      (workspace.items?.length
+        ? {
+            auditId: `chat-${Date.now()}`,
+            deal: draft.deal || workspace.deal || 0,
+            rate: draft.rate || workspace.rate || DEFAULT_RATE,
+            clientName: draft.clientName || workspace.clientName,
+            scope: draft.scope || workspace.scope || '',
+            chat: draft.chat || workspace.chat || '',
+            items: workspace.items,
+            replies: null,
+            upiId: draft.upiId || workspace.upiId || '',
+          }
+        : null);
+    if (!baseReceipt) return false;
+    const target = findFuzzyItem(baseReceipt.items, priceEdit.itemTitleMatch);
     if (!target) return false;
-    const items = latestReceipt.items.map((i) =>
+    const items = baseReceipt.items.map((i) =>
       i.id === target.id
         ? { ...i, suggested_price: priceEdit.newPrice, flat_fee: true, included: true }
         : i
     );
-    const receipt = { ...latestReceipt, items };
+    const receipt = { ...baseReceipt, items };
     setLatestReceipt(receipt);
-    setMessages((prev) =>
-      prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m))
-    );
+    setHasReceipt(true);
+    setMessages((prev) => {
+      const hasReceiptMsg = prev.some((m) => m.type === 'receipt');
+      const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
+      return hasReceiptMsg
+        ? updated
+        : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+    });
     onAuditSync?.({
+      auditId: receipt.auditId,
       deal: receipt.deal,
       rate: receipt.rate,
       clientName: receipt.clientName,
@@ -420,11 +461,46 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       .map((m) => ({ role: m.role, text: m.text }));
     push({ role: 'user', text });
     setInput('');
+
+    // 1) Deterministic parse FIRST, every message. Known fields merge in
+    //    and are never cleared — the LLM never gates extraction.
+    const parsed = parseRequirement(text);
+    let base = { ...draft };
+    if (hasReceipt && !stage && (parsed.dealAmount || parsed.originalScope)) {
+      // New requirement after a receipt: keep rate/UPI/client, fresh deal/scope/ask.
+      base = { rate: draft.rate, upiId: draft.upiId, clientName: draft.clientName };
+    }
+    let merged = mergeIntakeState(base, parsed);
+    if (stage === 'needDeal') {
+      const amount = parseBareAmount(text) || parsed.dealAmount;
+      if (amount) merged = { ...merged, deal: amount };
+    } else if (stage === 'needScope') {
+      merged = { ...merged, scope: parsed.originalScope || text };
+      if (parsed.clientChat) merged = mergeIntakeState(merged, parsed);
+    } else if (stage === 'needAsk') {
+      merged = { ...merged, chat: parsed.clientChat || text };
+    }
+    if (!merged.upiId && workspace.upiId) merged = { ...merged, upiId: workspace.upiId };
+    setDraft(merged);
+
+    // 2) Complete requirement -> straight to audit. Rate defaults with a
+    //    stated assumption; UPI never blocks the receipt.
+    if (shouldAudit({ ...merged, stage, hasReceipt }, text)) {
+      setTyping(true);
+      try {
+        await continueFlow(merged);
+      } finally {
+        setTyping(false);
+      }
+      return;
+    }
+
+    // 3) Everything else (questions, edits, chat) -> LLM with merged state.
     setTyping(true);
     try {
       const { res, data } = await postJson('/api/chat', {
         messages: history,
-        state: chatState(),
+        state: chatState(merged),
         userMessage: text,
       });
       if (!res.ok) {
@@ -433,23 +509,15 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         );
       }
       const fields = data.fields || {};
-      const merged = mergeFields(
-        latestReceipt
-          ? {
-              deal: latestReceipt.deal,
-              rate: latestReceipt.rate,
-              upiId: latestReceipt.upiId,
-              scope: latestReceipt.scope,
-              chat: latestReceipt.chat,
-              clientName: latestReceipt.clientName,
-            }
-          : { ...draft },
-        fields
-      );
+      merged = mergeIntakeState(merged, fields);
       setDraft(merged);
+      const reply = guardReplyAgainstKnownFields(data.reply, merged);
 
-      if (data.action === 'audit' && merged.deal && merged.scope && merged.chat) {
-        botSay(data.reply);
+      if (
+        (data.action === 'audit' || shouldAudit({ ...merged, stage, hasReceipt }, text)) &&
+        merged.deal && merged.scope && merged.chat
+      ) {
+        botSay(reply);
         await continueFlow(merged);
         return;
       }
@@ -457,25 +525,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         const ok = applyPriceEdit(data.priceEdit);
         botSay(
           ok
-            ? data.reply
-            : `I could not find that item on the current receipt. ${data.reply}`
+            ? reply
+            : `I could not find that item on the current receipt. ${reply}`
         );
       } else if (data.action === 'set_field') {
-        if (fields.upi) applyUpi(fields.upi);
-        botSay(data.reply);
+        if (merged.upiId) applyUpi(merged.upiId);
+        botSay(reply);
       } else if (data.action === 'show_receipt' && latestReceipt) {
-        botSay(data.reply);
+        botSay(reply);
         push({ role: 'bot', type: 'receipt', receipt: latestReceipt });
       } else if (data.action === 'draft_reply' && latestReceipt) {
-        botSay(data.reply);
+        botSay(reply);
         handleDraftReply(latestReceipt);
       } else {
-        // Questions and everything else: the LLM reply IS the answer.
-        // It has state + history, so it must not restart intake.
-        botSay(data.reply);
+        botSay(reply);
       }
     } catch (err) {
-      const parsed = parseRequirement(text);
       const looksLikeRequirement = Boolean(
         stage || parsed.dealAmount || parsed.originalScope || parsed.clientChat || parsed.upiId
       );
@@ -536,9 +601,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     }
   };
 
-  const handleCopyApproval = (receipt) => {
+  const approvalUrlFor = (receipt) => {
     const { extras, grand } = receiptTotals(receipt);
-    const url = encodeQuoteToUrl({
+    return encodeQuoteToUrl({
       quoteNo: workspace.quoteNo,
       freelancerName: workspace.freelancerName,
       clientName: receipt.clientName,
@@ -548,6 +613,8 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       pricingMode: 'hourly',
       taxRate: workspace.taxRate,
       paymentInfo: receipt.upiId || '',
+      advancePct: ADVANCE_PCT,
+      advanceAmount: advanceFor(grand, ADVANCE_PCT),
       extras: extras.map((e) => ({
         title: e.title,
         hours: e.estimated_hours,
@@ -557,6 +624,40 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         price: itemPrice(e),
       })),
     });
+  };
+
+  const receiptDataFor = (receipt) => ({
+    clientName: receipt.clientName,
+    freelancerName: workspace.freelancerName,
+    quoteNo: workspace.quoteNo,
+    date: new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
+    deal: receipt.deal,
+    items: receipt.items,
+    rate: receipt.rate,
+    taxRate: workspace.taxRate,
+    upiId: receipt.upiId || '',
+    advancePct: ADVANCE_PCT,
+  });
+
+  const handleReceiptImage = async (receipt) => {
+    try {
+      botSay(await downloadReceiptImage(receiptDataFor(receipt)));
+    } catch {
+      botSay('Receipt image could not be created in this browser. The receipt above still works for approval.');
+    }
+  };
+
+  const handleReceiptWhatsApp = async (receipt) => {
+    try {
+      botSay(await shareReceiptWhatsApp(receiptDataFor(receipt), approvalUrlFor(receipt)));
+    } catch {
+      botSay('WhatsApp share could not open here. Download the receipt image and attach it manually.');
+    }
+  };
+
+  const handleCopyApproval = (receipt) => {
+    const { grand } = receiptTotals(receipt);
+    const url = approvalUrlFor(receipt);
     copyText(
       url,
       `Approval link copied for ${formatCurrency(grand, 'INR')} total. Paste it to your client when ready — I have not sent anything.`
@@ -578,8 +679,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const renderReceipt = (receipt) => {
     const { extras, extraTotal, taxAmt, grand } = receiptTotals(receipt);
+    const advanceAmount = advanceFor(grand, ADVANCE_PCT);
     const qr = receipt.upiId
-      ? buildUpiQrDataUrl(receipt.upiId, workspace.freelancerName, grand)
+      ? buildUpiQrDataUrl(receipt.upiId, workspace.freelancerName, advanceAmount)
       : '';
     return (
       <div className="w-full">
@@ -644,12 +746,17 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               Total = {formatCurrency(receipt.deal, 'INR')} deal + {formatCurrency(extraTotal, 'INR')} added
               {taxAmt > 0 ? ` + ${formatCurrency(taxAmt, 'INR')} GST` : ''} = {formatCurrency(grand, 'INR')}.
             </p>
+            <div className="flex justify-between gap-3 rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-2">
+              <dt className="font-bold text-[#065F46]">Advance to start ({ADVANCE_PCT}%)</dt>
+              <dd className="font-mono font-extrabold text-[#065F46]">{formatCurrency(advanceAmount, 'INR')}</dd>
+            </div>
+            <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, ADVANCE_PCT, 'INR')}. Work starts after client approves and advance is confirmed.</p>
           </dl>
           {qr ? (
             <div className="mt-3 flex items-center gap-3 rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-3">
-              <img src={qr} alt={`UPI payment QR for ${formatCurrency(grand, 'INR')}`} className="w-16 h-16 rounded-lg bg-white" />
+              <img src={qr} alt={`UPI advance QR for ${formatCurrency(advanceAmount, 'INR')}`} className="w-16 h-16 rounded-lg bg-white" />
               <div className="text-xs">
-                <p className="font-bold text-[#111315]">Scan to pay via UPI</p>
+                <p className="font-bold text-[#111315]">Scan to pay advance {formatCurrency(advanceAmount, 'INR')}</p>
                 <p className="font-mono text-[#5C636E] break-all">{receipt.upiId}</p>
               </div>
             </div>
@@ -666,6 +773,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             className="min-h-[44px] flex-1 px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
           >
             Copy Approval Link
+          </button>
+          <button
+            type="button"
+            onClick={() => handleReceiptImage(receipt)}
+            className="min-h-[44px] flex-1 px-3 rounded-xl bg-white border border-[#D8D5CC] hover:border-[#111315] text-[#111315] text-xs font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+          >
+            Download receipt image
+          </button>
+          <button
+            type="button"
+            onClick={() => handleReceiptWhatsApp(receipt)}
+            className="min-h-[44px] flex-1 px-3 rounded-xl bg-[#128C4A] hover:bg-[#0E733D] text-white text-xs font-bold transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
+          >
+            Share on WhatsApp
           </button>
           <button
             type="button"
