@@ -2115,6 +2115,7 @@ export default function App() {
           taxRate,
           pricingMode,
           scopeMemory,
+          historyCount: history.length,
           profile,
           priceBook,
           advancePct,

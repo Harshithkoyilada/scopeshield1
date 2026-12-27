@@ -11,18 +11,13 @@ import { advanceFor, advanceLabel } from '../utils/advance';
 import { profileHasRateOrUpi } from '../utils/profile';
 import { memorySummaryForChat } from '../utils/scopeMemory';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
+import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE } from '../utils/welcome';
 
-const GREETING =
-  'Hi! How can I help you? Tell me your deal and what the client asked for.';
 const DISMISS_KEY = 'scopeshield_chat_dismissed';
 const DEFAULT_RATE = 1000;
 const TTS_KEY = 'scopeshield_chat_tts';
 
-const QUICK_CHIPS = [
-  '₹12k deal, 2 reels, client wants 1 extra reel + thumbnail tomorrow',
-  '₹25,000 deal for a 5-page website, client asked to add a payment gateway',
-  'Bhaiya reel sahi hai, ek extra reel aur bana do kal tak',
-];
+// Welcome chips come from utils/welcome (Price extra work / Hinglish / Draft).
 
 let msgId = 0;
 const nextId = () => ++msgId;
@@ -97,7 +92,15 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const advancePct = workspace.advancePct ?? 50;
   const profile = workspace.profile || {};
   const profileRate = profile.hourlyRate || null;
-  const [messages, setMessages] = useState([{ id: nextId(), role: 'bot', text: GREETING }]);
+  const [messages, setMessages] = useState([]);
+  const [greetingTyping, setGreetingTyping] = useState(false);
+  const [chipsUsed, setChipsUsed] = useState(false);
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(DISMISS_KEY) === '1' || sessionStorage.getItem(DISMISS_KEY) === '1';
+    } catch { return false; }
+  });
+  const welcomeShownRef = useRef(false);
   const [input, setInput] = useState('');
   const [typing, setTyping] = useState(false);
   const [draft, setDraft] = useState({});
@@ -116,21 +119,42 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const inputRef = useRef(null);
   const autoOpenedRef = useRef(false);
 
-  // Auto-open once shortly after load, unless dismissed this session.
+  const welcome = buildWelcome({
+    dismissed,
+    profile,
+    scopeMemory: workspace.scopeMemory,
+    historyCount: workspace.historyCount,
+  });
+
+  // First visit: bubble pulses, chat auto-opens once after ~800ms.
+  // Dismissed before (localStorage): never auto-open again.
   useEffect(() => {
     if (autoOpenedRef.current) return;
     autoOpenedRef.current = true;
-    let dismissed = false;
-    try {
-      dismissed = sessionStorage.getItem(DISMISS_KEY) === '1';
-    } catch {
-      dismissed = false;
-    }
-    if (dismissed) return;
+    if (!welcome.autoOpen) return;
     const t = setTimeout(() => onOpenChange(true), 800);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Greeting with brief typing dots on first open (auto or manual).
+  // No voice autoplay: greeting is pushed silently, never spoken.
+  useEffect(() => {
+    if (!open || welcomeShownRef.current) return;
+    welcomeShownRef.current = true;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    if (reduced) {
+      push({ role: 'bot', text: welcome.greeting });
+      return;
+    }
+    setGreetingTyping(true);
+    const t = setTimeout(() => {
+      setGreetingTyping(false);
+      push({ role: 'bot', text: welcome.greeting });
+    }, 650);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -156,7 +180,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const closeChat = () => {
     stopSpeaking();
+    setDismissed(true);
     try {
+      localStorage.setItem(DISMISS_KEY, '1');
       sessionStorage.setItem(DISMISS_KEY, '1');
     } catch {
       // storage unavailable; bubble still closes
@@ -727,6 +753,22 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     push({ role: 'bot', type: 'reply', text });
   };
 
+  const handleWelcomeChip = (id) => {
+    setChipsUsed(true);
+    if (id === 'hinglish') {
+      handleSend(HINGLISH_EXAMPLE);
+    } else if (id === 'draft') {
+      if (latestReceipt) handleDraftReply(latestReceipt);
+      else {
+        botSay('Share your deal and what the client asked for first — I will price it, then draft the reply.');
+        inputRef.current?.focus();
+      }
+    } else {
+      botSay('Tell me the deal amount, what was agreed, and what the client wants now.');
+      inputRef.current?.focus();
+    }
+  };
+
   const renderReceipt = (receipt) => {
     const { extras, extraTotal, taxAmt, grand } = receiptTotals(receipt);
     const advanceAmount = advanceFor(grand, advancePct);
@@ -1032,7 +1074,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               </div>
             ))}
 
-            {typing && (
+            {(typing || greetingTyping) && (
               <div className="flex justify-start" aria-label="ScopeShield AI is auditing">
                 <div className="rounded-2xl rounded-bl-md bg-white border border-[#E5E3DC] px-4 py-3 flex gap-1.5">
                   {[0, 1, 2].map((i) => (
@@ -1046,16 +1088,16 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               </div>
             )}
 
-            {!hasReceipt && !typing && (
-              <div className="flex flex-wrap gap-2 pt-1">
-                {QUICK_CHIPS.map((chip) => (
+            {shouldShowWelcomeChips(messages, chipsUsed) && !typing && !greetingTyping && messages.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1" aria-label="Suggested actions">
+                {welcome.chips.map((chip) => (
                   <button
-                    key={chip}
+                    key={chip.id}
                     type="button"
-                    onClick={() => handleSend(chip)}
+                    onClick={() => handleWelcomeChip(chip.id)}
                     className="min-h-[44px] text-left rounded-full bg-white border border-[#D8D5CC] hover:border-[#0F766E] px-3.5 py-2 text-xs font-semibold text-[#111315] transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
                   >
-                    {chip}
+                    {chip.label}
                   </button>
                 ))}
               </div>
@@ -1120,7 +1162,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         style={{ marginBottom: 'env(safe-area-inset-bottom)' }}
       >
         <span className="relative z-10">{open ? <IconClose /> : <IconChat />}</span>
-        {!open && (
+        {!open && (dismissed || !welcomeShownRef.current) && (
           <span
             className="absolute top-0.5 right-0.5 z-10 w-4 h-4 rounded-full bg-rose-500 border-2 border-white"
             aria-hidden="true"
