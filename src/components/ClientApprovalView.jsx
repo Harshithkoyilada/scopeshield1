@@ -1,10 +1,10 @@
 import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
-import { buildUpiQrUrl } from '../utils/shareQuote';
+import { buildUpiQrDataUrl } from '../utils/shareQuote';
 
 export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const [signMode, setSignMode] = useState('type'); // 'type' | 'draw'
-  const [typedSignature, setTypedSignature] = useState(quoteData.clientName || '');
+  const [typedSignature, setTypedSignature] = useState('');
   const [hasDrawn, setHasDrawn] = useState(false);
   const [drawnDataUrl, setDrawnDataUrl] = useState('');
   const [approvedAt, setApprovedAt] = useState('');
@@ -28,7 +28,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   const qrUrl =
     currency === 'INR'
-      ? buildUpiQrUrl(quoteData.paymentInfo, quoteData.freelancerName, grandTotal)
+      ? buildUpiQrDataUrl(quoteData.paymentInfo, quoteData.freelancerName, grandTotal)
       : '';
 
   const canSign = signMode === 'type' ? typedSignature.trim().length >= 2 : hasDrawn;
@@ -119,9 +119,13 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(approvalMessage)}`;
 
-  const handleCopyConfirmation = () => {
-    navigator.clipboard?.writeText(approvalMessage);
-    onToast?.(`Copied signed confirmation for ${quoteData.freelancerName || 'Freelancer'}`);
+  const handleCopyConfirmation = async () => {
+    try {
+      await navigator.clipboard.writeText(approvalMessage);
+      onToast?.(`Copied confirmation — send it to ${quoteData.freelancerName || 'your freelancer'}`);
+    } catch {
+      onToast?.('Copy failed — select the confirmation text below and copy manually');
+    }
   };
 
   return (
@@ -154,6 +158,10 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 Prepared for{' '}
                 <strong className="text-[#111315]">{quoteData.clientName || 'Client'}</strong> ·{' '}
                 {quoteData.projectTitle || 'Project Update'}
+              </p>
+              <p className="text-[11px] text-[#5C636E] mt-1">
+                Demo confirmation: after approving, send the confirmation text back to your
+                freelancer so they can lock this in.
               </p>
             </div>
             <div className="text-right space-y-1 shrink-0">
@@ -207,6 +215,13 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               </span>
             </div>
           </div>
+
+          {currency === 'INR' && !qrUrl && (
+            <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 text-xs text-[#5C636E]">
+              No UPI ID was included in this quote, so there is no payment QR. Ask your freelancer
+              for their UPI ID to pay {formatCurrency(grandTotal, currency)}.
+            </div>
+          )}
 
           {qrUrl && (
             <div className="rounded-xl bg-[#F7F6F2] border border-[#E5E3DC] p-4 flex items-center gap-4">
@@ -327,6 +342,19 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                     </span>
                   )}
                 </div>
+              </div>
+
+              <div className="space-y-1.5 no-print">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-[#5C636E]">
+                  Send this confirmation to {quoteData.freelancerName || 'your freelancer'}
+                </label>
+                <textarea
+                  readOnly
+                  rows={3}
+                  value={approvalMessage}
+                  onFocus={(e) => e.target.select()}
+                  className="w-full rounded-lg border border-[#E5E3DC] bg-[#FAF9F6] px-3 py-2 text-xs leading-relaxed"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 no-print">

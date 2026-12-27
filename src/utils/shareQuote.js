@@ -1,3 +1,5 @@
+import qrcode from 'qrcode-generator';
+
 export function encodeQuoteToUrl(payload) {
   try {
     const json = JSON.stringify(payload);
@@ -43,14 +45,26 @@ export function decodeQuoteFromUrl() {
   }
 }
 
-export function buildUpiQrUrl(upiId, payeeName, amount) {
+export function buildUpiUri(upiId, payeeName, amount) {
   const cleanUpi = (upiId || '').trim();
   const amt = Number(amount);
   if (!cleanUpi || !cleanUpi.includes('@') || !Number.isFinite(amt) || amt <= 0) return '';
-  const upiUri = `upi://pay?pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(
+  return `upi://pay?pa=${encodeURIComponent(cleanUpi)}&pn=${encodeURIComponent(
     payeeName || 'Freelancer'
   )}&am=${encodeURIComponent(String(amt))}&cu=INR`;
-  return `https://api.qrserver.com/v1/create-qr-code/?size=160x160&margin=6&data=${encodeURIComponent(
-    upiUri
-  )}`;
+}
+
+// QR is generated locally (qrcode-generator) so the UPI ID, payee and amount
+// never leave the browser for a third-party QR service.
+export function buildUpiQrDataUrl(upiId, payeeName, amount) {
+  const upiUri = buildUpiUri(upiId, payeeName, amount);
+  if (!upiUri) return '';
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(upiUri);
+    qr.make();
+    return qr.createDataURL(5, 8);
+  } catch {
+    return '';
+  }
 }

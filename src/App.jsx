@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { PRESETS, formatCurrency } from './data/presets';
-import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrUrl } from './utils/shareQuote';
+import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl } from './utils/shareQuote';
 import ClientApprovalView from './components/ClientApprovalView';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
@@ -19,9 +19,49 @@ const SLOP_WORDS = [
 
 function loadHistory() {
   try {
-    return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (e) =>
+        e &&
+        typeof e === 'object' &&
+        typeof e.clientName === 'string' &&
+        Number.isFinite(Number(e.grand))
+    );
   } catch {
     return [];
+  }
+}
+
+// POST /api/audit with a timeout and safe JSON parsing, so a platform
+// HTML error page (413/504) or a hung request shows a friendly message.
+async function postAudit(body) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 45000);
+  try {
+    const res = await fetch('/api/audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error(
+        `Audit service returned an unexpected response (HTTP ${res.status}). Please retry in a moment.`
+      );
+    }
+    return { res, data };
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Audit timed out after 45 seconds. Check your connection and retry.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -128,7 +168,7 @@ function runLocalExaminerLoop(currentText, baseCleanText, extraFormatted, grandF
   }
 
   if (fixes.length === 0) {
-    // Tighten minor phrasing for crisp 9.6/10 polish
+    // Tighten minor phrasing
     text = text
       .replace(/I put together a quick add-on quote for/gi, 'the add-on comes to')
       .replace(/fall outside our/gi, 'sit outside our')
@@ -137,15 +177,17 @@ function runLocalExaminerLoop(currentText, baseCleanText, extraFormatted, grandF
     fixes.push('tightened phrasing for 1-glance WhatsApp approval');
   }
 
-  const afterScore = 9.6;
+  // Honest heuristic: re-score the rewritten text with the same local
+  // checker instead of claiming a fixed score.
+  const afterScore = evaluateReplyLive(text, grandFormatted).score;
   return {
     fixed_reply: text,
     passes: fixes.length >= 2 ? 2 : 1,
     beforeScore: before.score,
     reply_audit: {
       score: afterScore,
-      verdict: 'Examiner Loop Passed',
-      note: `Auto-fixed (${before.score} -> ${afterScore}/10): ${fixes.join(' & ')}.`,
+      verdict: 'Local heuristic check',
+      note: `Auto-fixed locally (${before.score} -> ${afterScore}/10 heuristic): ${fixes.join(' & ')}.`,
     },
   };
 }
@@ -229,7 +271,7 @@ export default function App() {
   const [autoFixBadge, setAutoFixBadge] = useState('');
 
   const [taxRate, setTaxRate] = useState(0);
-  const [paymentInfo, setPaymentInfo] = useState('harshith@upi');
+  const [paymentInfo, setPaymentInfo] = useState('');
 
   // Multimodal media inputs: Screenshot + Voice Note / Mic Recording
   const [screenshotName, setScreenshotName] = useState('');
@@ -256,6 +298,8 @@ export default function App() {
   const paperRef = useRef(null);
   const recorderRef = useRef(null);
   const recordTimerRef = useRef(null);
+  const recordStopTimerRef = useRef(null);
+  const recordStreamRef = useRef(null);
 
   const showToast = (msg) => {
     setToast(msg);
@@ -267,6 +311,13 @@ export default function App() {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (recordStopTimerRef.current) clearTimeout(recordStopTimerRef.current);
+      try {
+        recorderRef.current?.stop();
+      } catch {
+        // already stopped
+      }
+      recordStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
   }, []);
 
@@ -311,7 +362,7 @@ export default function App() {
 
   const qrUrl = useMemo(() => {
     if (form.currency !== 'INR') return '';
-    return buildUpiQrUrl(paymentInfo, form.freelancerName, grandTotal);
+    return buildUpiQrDataUrl(paymentInfo, form.freelancerName, grandTotal);
   }, [paymentInfo, form.freelancerName, grandTotal, form.currency]);
 
   const segments = useMemo(
@@ -328,6 +379,16 @@ export default function App() {
   const handleLoadPreset = (key) => {
     const p = PRESETS[key];
     if (!p) return;
+    if (isRecording) {
+      try {
+        recorderRef.current?.stop();
+      } catch {
+        // already stopped
+      }
+      setIsRecording(false);
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (recordStopTimerRef.current) clearTimeout(recordStopTimerRef.current);
+    }
     setPresetKey(key);
     setLeftMode('redline');
     setRightFace('invoice');
@@ -424,22 +485,16 @@ export default function App() {
     const beforeScore = liveReplyAudit.score;
 
     try {
-      const res = await fetch('/api/audit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'autofix',
-          draftReply: displayedReply,
-          tone,
-          clientName: form.clientName,
-          projectTitle: form.projectTitle,
-          extraFormatted,
-          grandFormatted,
-          pricingMode,
-        }),
+      const { res, data } = await postAudit({
+        mode: 'autofix',
+        draftReply: displayedReply,
+        tone,
+        clientName: form.clientName,
+        projectTitle: form.projectTitle,
+        extraFormatted,
+        grandFormatted,
+        pricingMode,
       });
-
-      const data = await res.json();
       if (res.ok && data?.fixed_reply) {
         setCustomReplyText(data.fixed_reply);
         setReplyEdited(true);
@@ -475,6 +530,10 @@ export default function App() {
   const handleScreenshotUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setAuditError('Please choose an image file for the chat screenshot.');
+      return;
+    }
     if (file.size > 4.5 * 1024 * 1024) {
       setAuditError('Please choose a screenshot smaller than 4.5 MB.');
       return;
@@ -496,6 +555,10 @@ export default function App() {
   const handleAudioUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith('audio/')) {
+      setAuditError('Please choose an audio file for the voice note.');
+      return;
+    }
     if (file.size > 4.5 * 1024 * 1024) {
       setAuditError('Please choose a voice note smaller than 4.5 MB.');
       return;
@@ -519,6 +582,7 @@ export default function App() {
       recorderRef.current?.stop();
       setIsRecording(false);
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (recordStopTimerRef.current) clearTimeout(recordStopTimerRef.current);
       return;
     }
 
@@ -529,7 +593,9 @@ export default function App() {
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordStreamRef.current = stream;
       const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/mp4';
+      const extension = mimeType.includes('mp4') ? 'm4a' : 'webm';
       const recorder = new MediaRecorder(stream, { mimeType });
       const chunks = [];
 
@@ -539,12 +605,16 @@ export default function App() {
 
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
+        recordStreamRef.current = null;
+        setIsRecording(false);
+        if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+        if (recordStopTimerRef.current) clearTimeout(recordStopTimerRef.current);
         const blob = new Blob(chunks, { type: mimeType });
         const reader = new FileReader();
         reader.onload = () => {
           const dataUrl = String(reader.result || '');
           const base64Part = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
-          setAudioName(`voice-note-${new Date().toLocaleTimeString('en-IN', { hour12: false }).replaceAll(':', '')}.webm`);
+          setAudioName(`voice-note-${new Date().toLocaleTimeString('en-IN', { hour12: false }).replaceAll(':', '')}.${extension}`);
           setAudioUrl(dataUrl);
           setAudioBase64(base64Part);
           setAudioMime(mimeType);
@@ -561,6 +631,16 @@ export default function App() {
       recordTimerRef.current = setInterval(() => {
         setRecordSeconds((s) => s + 1);
       }, 1000);
+      // Cap recordings at 60s so uploads stay small and the mic never
+      // stays open if the user forgets to stop.
+      recordStopTimerRef.current = setTimeout(() => {
+        try {
+          recorder.stop();
+        } catch {
+          // already stopped
+        }
+        showToast('Recording stopped at 60 seconds');
+      }, 60000);
     } catch {
       setAuditError('Microphone permission denied. Upload a WhatsApp .ogg/.mp3 voice note instead.');
     }
@@ -601,25 +681,19 @@ export default function App() {
     setAuditError('');
 
     try {
-      const res = await fetch('/api/audit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectTitle: form.projectTitle,
-          originalScope: form.originalScope,
-          clientChat: form.clientChat,
-          screenshotBase64,
-          screenshotMimeType: screenshotMime,
-          audioBase64,
-          audioMimeType: audioMime,
-          hourlyRate: form.hourlyRate,
-          currency: form.currency,
-          originalDeal: form.originalDeal,
-          clientName: form.clientName,
-        }),
+      const { res, data } = await postAudit({
+        projectTitle: form.projectTitle,
+        originalScope: form.originalScope,
+        clientChat: form.clientChat,
+        screenshotBase64,
+        screenshotMimeType: screenshotMime,
+        audioBase64,
+        audioMimeType: audioMime,
+        hourlyRate: form.hourlyRate,
+        currency: form.currency,
+        originalDeal: form.originalDeal,
+        clientName: form.clientName,
       });
-
-      const data = await res.json();
 
       if (!res.ok) {
         if (data?.fallbackAllowed) {
@@ -635,7 +709,9 @@ export default function App() {
         throw new Error([data?.error, data?.details].filter(Boolean).join(' — ') || 'Audit request failed.');
       }
 
-      if (data.transcript) {
+      // Only media audits replace the chat with the model transcript;
+      // typed chat stays exactly as the user pasted it.
+      if (data.transcript && (data.source === 'live_audio' || data.source === 'live_vision')) {
         setForm((f) => ({ ...f, clientChat: data.transcript }));
       }
       if (Array.isArray(data.items)) {
@@ -954,9 +1030,13 @@ export default function App() {
                       </label>
                       <input
                         type="number"
+                        min="0"
                         value={form.originalDeal}
                         onChange={(e) =>
-                          setForm((f) => ({ ...f, originalDeal: Number(e.target.value) || 0 }))
+                          setForm((f) => ({
+                            ...f,
+                            originalDeal: Math.max(0, Number(e.target.value) || 0),
+                          }))
                         }
                         className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs font-mono"
                       />
@@ -967,9 +1047,13 @@ export default function App() {
                       </label>
                       <input
                         type="number"
+                        min="0"
                         value={form.hourlyRate}
                         onChange={(e) =>
-                          setForm((f) => ({ ...f, hourlyRate: Number(e.target.value) || 0 }))
+                          setForm((f) => ({
+                            ...f,
+                            hourlyRate: Math.max(0, Number(e.target.value) || 0),
+                          }))
                         }
                         className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs font-mono"
                       />
@@ -1370,7 +1454,7 @@ export default function App() {
                   <input
                     value={paymentInfo}
                     onChange={(e) => setPaymentInfo(e.target.value)}
-                    placeholder="UPI ID (auto-QR)"
+                    placeholder="Your UPI ID (for QR)"
                     className="w-28 sm:w-32 bg-white border border-[#E5E3DC] rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none focus:border-[#111315]"
                   />
                 </div>
@@ -1524,10 +1608,14 @@ export default function App() {
                         />
                       )}
                       <div className="text-xs text-[#5C636E] space-y-1">
-                        {paymentInfo.trim() && (
+                        {paymentInfo.trim() ? (
                           <div className="font-mono text-[#111315] font-semibold">
                             UPI: {paymentInfo}
                           </div>
+                        ) : (
+                          form.currency === 'INR' && (
+                            <p>Add your UPI ID above to show a payment QR here.</p>
+                          )
                         )}
                         <p>In-scope revisions remain included at zero charge.</p>
                       </div>
@@ -1626,7 +1714,7 @@ export default function App() {
                               : 'bg-[#111315] hover:bg-[#23272B] text-white'
                           }`}
                         >
-                          {isAutoFixing ? 'Fixing...' : 'Auto-Fix to 9.5+'}
+                          {isAutoFixing ? 'Fixing...' : 'Auto-Fix reply'}
                         </button>
                       )}
                     </div>
