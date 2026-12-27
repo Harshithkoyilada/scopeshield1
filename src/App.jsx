@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { PRESETS, formatCurrency } from './data/presets';
 import { encodeQuoteToUrl, decodeQuoteFromUrl, buildUpiQrDataUrl } from './utils/shareQuote';
 import ClientApprovalView from './components/ClientApprovalView';
+import LandingHero from './components/LandingHero';
+import ChatBubble from './components/ChatBubble';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -291,6 +293,7 @@ export default function App() {
   const [auditModeBadge, setAuditModeBadge] = useState('Demo preset');
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [history, setHistory] = useState(loadHistory);
 
   const [toast, setToast] = useState('');
@@ -823,6 +826,31 @@ export default function App() {
     }
   };
 
+  // Chat bubble audit -> workspace sync. Additive: same state setters the
+  // workspace audit uses, so invoice/reply/approval stay consistent.
+  const handleChatAuditSync = (r) => {
+    setForm((f) => ({
+      ...f,
+      currency: 'INR',
+      originalDeal: r.deal,
+      hourlyRate: r.rate,
+      clientName: r.clientName || f.clientName,
+      originalScope: r.scope,
+      clientChat: r.chat,
+    }));
+    if (r.upiId) setPaymentInfo(r.upiId);
+    if (Array.isArray(r.items)) setItems(r.items);
+    if (r.replies) {
+      setReplies(r.replies);
+      setReplyEdited(false);
+      setAutoFixBadge('');
+    }
+    if (r.replyAudit) setReplyAudit(r.replyAudit);
+    setAuditError('');
+    setAuditModeBadge(r.provider === 'nvidia' ? 'NVIDIA live' : 'Gemini 2.5 live');
+    setLeftMode('redline');
+  };
+
   const handlePaperMove = (e) => {
     if (e.pointerType === 'touch' || !paperRef.current) return;
     const rect = paperRef.current.getBoundingClientRect();
@@ -961,8 +989,10 @@ export default function App() {
         </div>
       </header>
 
+      <LandingHero onTryChat={() => setChatOpen(true)} />
+
       {/* Main Split-Screen Workspace */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5">
+      <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5 scroll-mt-20">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT PANE: Interactive Redline Client Chat (5 cols) */}
           <section
@@ -1807,6 +1837,22 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <ChatBubble
+        open={chatOpen}
+        onOpenChange={setChatOpen}
+        workspace={{
+          upiId: paymentInfo,
+          freelancerName: form.freelancerName,
+          clientName: form.clientName,
+          quoteNo: form.quoteNo,
+          projectTitle: form.projectTitle,
+          taxRate,
+          pricingMode,
+        }}
+        onAuditSync={handleChatAuditSync}
+        onUpiChange={setPaymentInfo}
+      />
 
       {historyOpen && (
         <div
