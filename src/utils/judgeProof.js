@@ -3,6 +3,9 @@
 // instead of asking permission, and keeping money math straight. These
 // pure functions own those jobs; no network, no invented values.
 
+import { computeTotals, itemPrice } from './pricing.js';
+import { findFuzzyItem } from './intake.js';
+
 export const inr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString('en-IN')}`;
 
 const normSentence = (s) =>
@@ -40,7 +43,7 @@ export function stripRepeatedSentences(reply, previousAssistantTexts = [], userM
 }
 
 export function isGreetingOnly(text) {
-  return /^(hi|hello|hey|namaste|good\s+(morning|afternoon|evening))[\s!.]*$/i.test(
+  return /^(hi|hello|hey|namaste|good\s+(morning|afternoon|evening))(\s+(there|assistant|scopeshield|ai))?[\s!.]*$/i.test(
     String(text || '').trim()
   );
 }
@@ -57,7 +60,9 @@ export function isHistoryRequest(text) {
   return (
     /\b(print|show|repeat|list)\b[^.?!]{0,60}\b(all|full|entire|whole)\b[^.?!]{0,40}\b(txt|text|chat|conversation|history|messages?)\b/.test(t) ||
     /\bwhat did you (say|speak)\b/.test(t) ||
-    /\bchat history\b/.test(t)
+    /\bchat history\b/.test(t) ||
+    /\b(print|show|repeat|list)\b[^.?!]{0,80}\b(txt|text|history|conversation|messages?)\b/.test(t) ||
+    /\ball\b[^.?!]{0,40}\b(txt|text)\b[^.?!]{0,40}\b(spoke|said|till yet|so far)\b/.test(t)
   );
 }
 
@@ -109,15 +114,16 @@ export function discountReply({ clientName = '', deal, extraTotal, taxAmt, advan
 }
 
 export function isDiscountRequest(text) {
-  return /\b(too costly|too expensive|discount|reduce.*price|price.*reduce|negotiat|cheaper|budget)\b/i.test(
+  return /\b(too costly|too expensive|costly|discount|reduce.*price|price.*reduce|negotiat\w*|cheaper|budget|kam karo|kam kar do)\b/i.test(
     String(text || '')
   );
 }
 
 export function isDraftRequest(text) {
-  return /\b(draft|write|reply)\b[^.?!]{0,40}\b(reply|message|client|hinglish|hindi|whatsapp)\b/i.test(
-    String(text || '')
-  ) || /\bhinglish\b[^.?!]{0,30}\b(reply|draft|message)\b/i.test(String(text || ''));
+  const t = String(text || '');
+  return /\b(draft|write|reply|bana do|likh do)\b[^.?!]{0,50}\b(reply|message|client|hinglish|hindi|whatsapp)\b/i.test(t) ||
+    /\bhinglish\b[^.?!]{0,40}\b(reply|draft|message|mein|me)\b/i.test(t) ||
+    /\breply\b[^.?!]{0,30}\bhinglish\b/i.test(t);
 }
 
 export function wantsHinglish(text) {
@@ -333,4 +339,158 @@ export function clientPattern(summary) {
   if (summary.rushCount > 0) parts.push(`${summary.rushCount} rush asks`);
   if (summary.extraWorkPriced > 0) parts.push(`${inr(summary.extraWorkPriced)} extra work priced`);
   return `Pattern: ${parts.join(' · ')}.`;
+}
+
+// --- Sequence router -------------------------------------------------------
+// ONE deterministic entry point ChatBubble calls FIRST for every message,
+// before intake parsing and before the LLM. Live sequence failures came
+// from handlers gated on latestReceipt only (null after workspace receipt /
+// remount) and no snapshot/recall state; the router takes an effective
+// receipt + registry + snapshots + full messages so order is testable.
+
+export function dedupeAuditItems(items = []) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items || []) {
+    if (!item) continue;
+    const key = `${String(item.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}|${item.category || ''}|${Math.round(Number(item.suggested_price) || 0)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+export function receiptSnapshot(receipt, taxRate = 0, label = '') {
+  if (!receipt) return null;
+  const t = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+  return {
+    label, clientName: receipt.clientName || '', deal: receipt.deal,
+    extraTotal: t.extraTotal, taxAmt: t.taxAmt, grand: t.grand,
+    items: (receipt.items || []).map((i) => ({ title: i.title, price: itemPrice(i), category: i.category })),
+  };
+}
+
+export function applyPriceEditToReceipt(receipt, edit, { advancePct = 50, taxRate = 0 } = {}) {
+  if (!receipt || !edit) return null;
+  const target = findFuzzyItem(receipt.items || [], edit.itemTitleMatch);
+  if (!target) return null;
+  const items = receipt.items.map((i) =>
+    i.id === target.id || i === target
+      ? { ...i, suggested_price: edit.newPrice, flat_fee: true, included: true, category: 'out_of_scope' }
+      : i
+  );
+  const next = { ...receipt, items };
+  const t = computeTotals({ deal: next.deal, items, taxRate });
+  return {
+    receipt: next, title: target.title, oldPrice: itemPrice(target),
+    newPrice: edit.newPrice, grand: t.grand, extraTotal: t.extraTotal,
+    advance: Math.round((t.grand * advancePct) / 100),
+  };
+}
+
+export function deterministicIntent(text, ctx = {}) {
+  const t = String(text || '').trim();
+  const {
+    receipt = null, registry = {}, snapshots = [], messages = [],
+    freelancerName = '', advancePct = 50, taxRate = 0, rate = 1000,
+    memoryClients = [],
+  } = ctx;
+  if (!t) return null;
+  if (isGreetingOnly(t)) return { kind: 'greeting', reply: greetingReply({ freelancerName }) };
+  if (isHistoryRequest(t)) {
+    return { kind: 'history', reply: formatChatHistory([...messages, { role: 'user', text: t }]) };
+  }
+  // Total before a change: answer from snapshots, never the LLM/deal amount.
+  if (/\btotal\b[^.?!]{0,40}\bbefore\b/i.test(t) || /\bbefore\b[^.?!]{0,40}\b(change|edit|thumbnail)\b/i.test(t)) {
+    const topic = (t.match(/before\s+(?:the\s+)?([a-z]+)/i) || [])[1] || '';
+    const snap =
+      [...snapshots].reverse().find((s) => s && s.grand > 0 && topic && String(s.label || '').toLowerCase().includes(topic.toLowerCase())) ||
+      [...snapshots].reverse().find((s) => s && s.grand > 0 && /price edit/i.test(s.label || '')) ||
+      [...snapshots].reverse().find((s) => s && s.grand > 0);
+    if (snap) {
+      return { kind: 'total_before', reply: `Total before that change was ${inr(snap.grand)} (deal ${inr(snap.deal)} + added scope ${inr(snap.extraTotal)}).` };
+    }
+    if (receipt) {
+      const cur = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+      return { kind: 'total_before', reply: `I do not have an earlier total saved; current total is ${inr(cur.grand)}.` };
+    }
+    return { kind: 'total_before', reply: 'No receipt yet, so there is no earlier total. Share the deal and client ask and I will price it.' };
+  }
+  // Cross-client recall from registry + Scope Memory clients.
+  const known = [...Object.values(registry || {}), ...(memoryClients || [])];
+  const mentioned = [];
+  for (const c of known) {
+    const first = String(c.clientName || '').trim().split(/\s+/)[0];
+    if (first && new RegExp(`\\b${first}\\b`, 'i').test(t) && !mentioned.some((m) => m.clientName === c.clientName)) {
+      mentioned.push(c);
+    }
+  }
+  const looksLikeNewDeal = /\bdeal\b[^.?!]{0,30}\d|\d\s*(k|000)\b[^.?!]{0,30}\bdeal\b/i.test(t) && /\bwants?\b/i.test(t);
+  if (mentioned.length && /\b(deal|asking|asked|scope|total|what was|what is)\b/i.test(t) && !looksLikeNewDeal) {
+    const lines = mentioned.map((c) => {
+      const isCurrent = receipt && c.clientName.toLowerCase() === String(receipt.clientName || '').toLowerCase();
+      return `${c.clientName}: deal ${c.deal ? inr(c.deal) : 'unknown'}${c.scope ? `, scope ${c.scope}` : ''}${c.chat ? `, asking ${c.chat}` : ''}${c.total ? `, total ${inr(c.total)}` : ''}${isCurrent ? ' (current client)' : ' (previous client)'}.`;
+    });
+    return { kind: 'recall', reply: lines.join(' ') };
+  }
+  const needReceipt = (what) => ({
+    kind: 'need_receipt',
+    reply: `Share the deal and what the client asked for first — once the receipt is ready I will ${what} immediately, no need to ask again.`,
+  });
+  if (isDiscountRequest(t)) {
+    if (!receipt) return needReceipt('give the discount floor and ready reply');
+    const tot = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+    return { kind: 'discount', reply: discountReply({ clientName: receipt.clientName, deal: receipt.deal, extraTotal: tot.extraTotal, taxAmt: tot.taxAmt, advancePct }) };
+  }
+  if (isDraftRequest(t)) {
+    if (!receipt) return needReceipt('draft the client reply');
+    const tot = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+    const args = { clientName: receipt.clientName, items: receipt.items, extraTotal: tot.extraTotal, grand: tot.grand, advance: Math.round((tot.grand * advancePct) / 100), advancePct };
+    return { kind: 'draft', reply: wantsHinglish(t) ? hinglishDraft(args) : englishDraft(args) };
+  }
+  const edit = parsePriceEditIntent(t);
+  if (edit) {
+    if (!receipt) return needReceipt('apply that price edit');
+    const result = applyPriceEditToReceipt(receipt, edit, { advancePct, taxRate });
+    if (!result) {
+      const titles = (receipt.items || []).filter((i) => i.category !== 'in_scope').map((i) => i.title);
+      return { kind: 'price_edit_missing', reply: `I could not find "${edit.itemTitleMatch}" on the current receipt. Priced items: ${titles.join(', ') || 'none'}.` };
+    }
+    return { kind: 'price_edit', edit, result, reply: priceEditConfirmation({ ...result, advancePct }) };
+  }
+  if (isCaptionsRemoveRequest(t)) {
+    if (!receipt) return needReceipt('update captions');
+    const items = (receipt.items || []).filter((i) => !/caption/i.test(i.title));
+    if (items.length === (receipt.items || []).length) {
+      return { kind: 'captions_remove', reply: 'Captions are not on the current receipt, so nothing to remove.' };
+    }
+    const next = { ...receipt, items };
+    const tot = computeTotals({ deal: next.deal, items, taxRate });
+    return { kind: 'captions_remove', receipt: next, reply: `Removed Hindi + English captions; old receipt kept otherwise. New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated.` };
+  }
+  if (isCaptionsAddRequest(t)) {
+    if (!receipt) return needReceipt('price Hindi + English captions');
+    const existing = (receipt.items || []).find((i) => /caption/i.test(i.title));
+    const r = receipt.rate || rate || 1000;
+    let items;
+    if (existing && existing.category !== 'in_scope' && itemPrice(existing) > 0) {
+      return { kind: 'captions_add', reply: 'Hindi + English captions are already priced on the receipt — not adding them twice.' };
+    }
+    if (existing) {
+      // Was declared covered/free: bilingual captions are extra unless the
+      // agreed scope explicitly includes both languages (checked by caller
+      // via ctx.scopeIncludesBilingualCaptions).
+      if (ctx.scopeIncludesBilingualCaptions) {
+        return { kind: 'captions_add', reply: 'Hindi + English captions are already in your agreed scope, so they stay covered free.' };
+      }
+      items = receipt.items.map((i) => (i === existing ? { ...captionsItem(r), id: i.id } : i));
+    } else {
+      items = [...(receipt.items || []), captionsItem(r)];
+    }
+    const next = { ...receipt, items };
+    const tot = computeTotals({ deal: next.deal, items, taxRate });
+    return { kind: 'captions_add', receipt: next, reply: `Added Hindi + English captions at ${inr(r)} (estimate: 1 hr × ${inr(r)}/hr). New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated.` };
+  }
+  return null;
 }

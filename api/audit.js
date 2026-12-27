@@ -23,6 +23,16 @@ function unitDealPricing(scopeText, chatText, deal) {
   return null;
 }
 
+function dedupeItems(items) {
+  const seen = new Set();
+  return items.filter((item) => {
+    const key = `${String(item.title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}|${item.category}|${Math.round(Number(item.suggested_price) || 0)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export default async function handler(req, res) {
   applyCors(req, res);
 
@@ -271,6 +281,9 @@ Return ONLY valid JSON matching this exact schema:
     }
 
     const unitDeal = unitDealPricing(scopeText, chatText, originalDeal);
+    let unitApplied = false;
+    const bilingualCaptionsAsk = /caption/i.test(chatText) && /hindi/i.test(chatText) && /english/i.test(chatText);
+    const scopeHasBilingualCaptions = /caption/i.test(scopeText) && /hindi/i.test(scopeText) && /english/i.test(scopeText);
     const seenIds = new Set();
     const normalizedItems = parsed.items
       .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
@@ -278,7 +291,9 @@ Return ONLY valid JSON matching this exact schema:
       let category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
         ? item.category
         : 'needs_clarification';
-      const itemUnitMatch = unitDeal && new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''} ${chatText}`);
+      const itemUnitMatch = Boolean(unitDeal) && !unitApplied &&
+        new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''}`);
+      if (itemUnitMatch) unitApplied = true;
       const bookEntry = itemUnitMatch ? null : matchPriceBookEntry(item.title, priceBook);
       const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
       const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
@@ -289,6 +304,11 @@ Return ONLY valid JSON matching this exact schema:
       if (/revision/i.test(scopeText) && /spelling|typo/i.test(itemText) && !bookFlat) {
         category = 'in_scope';
       }
+      // Bilingual captions are extra work unless agreed scope explicitly
+      // includes captions in BOTH Hindi and English. Model declaring them
+      // covered/free is overridden deterministically.
+      const isBilingualCaptions = /caption/i.test(itemText) && bilingualCaptionsAsk && !scopeHasBilingualCaptions;
+      if (isBilingualCaptions) category = 'out_of_scope';
       // An explicitly "extra" price-book deliverable is out of scope even
       // if the model marked it in_scope.
       if (bookFlat && /\bextra\b/i.test(itemText)) category = 'out_of_scope';
@@ -298,7 +318,8 @@ Return ONLY valid JSON matching this exact schema:
       // added scope ₹0).
       if (bookFlat && category !== 'in_scope') category = 'out_of_scope';
       if (itemUnitMatch) category = 'out_of_scope';
-      const hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
+      let hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
+      if (isBilingualCaptions && hours <= 0) hours = 1;
       // One price truth: price-book flat rate when the deliverable matches
       // the freelancer's book; otherwise ALWAYS hours × rate. Model prices
       // drift (e.g. thumbnail 1h shown as ₹1,500); ignore and recompute.
@@ -307,9 +328,11 @@ Return ONLY valid JSON matching this exact schema:
           ? 0
           : itemUnitMatch
             ? unitDeal.total
-            : bookFlat
-              ? bookFlat.price
-              : Math.round(hours * (Number(hourlyRate) || 0));
+            : isBilingualCaptions
+              ? Math.round(hours * (Number(hourlyRate) || 0))
+              : bookFlat
+                ? bookFlat.price
+                : Math.round(hours * (Number(hourlyRate) || 0));
       const valuePrice =
         category === 'in_scope'
           ? 0
@@ -340,6 +363,51 @@ Return ONLY valid JSON matching this exact schema:
       };
     });
 
+    let finalItems = dedupeItems(normalizedItems);
+    // Same verbatim client quote = same ask, even if model retitled it.
+    {
+      const seenQuotes = new Set();
+      finalItems = finalItems.filter((i) => {
+        const q = String(i.client_quote || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        if (!q || q.length < 8) return true;
+        if (seenQuotes.has(q)) return false;
+        seenQuotes.add(q);
+        return true;
+      });
+    }
+    // Unit-deal line owns that deliverable: drop other priced items that
+    // are the same unit ask under a different title/price.
+    if (unitDeal && finalItems.some((i) => i.price_basis === 'deal_unit')) {
+      const unitRe = new RegExp(`\\b${unitDeal.unit}\\b`, 'i');
+      finalItems = finalItems.filter(
+        (i) => i.price_basis === 'deal_unit' || i.category === 'in_scope' ||
+          !unitRe.test(`${i.title || ''} ${i.client_quote || ''}`)
+      );
+    }
+    if (unitDeal && !finalItems.some((i) => i.price_basis === 'deal_unit')) {
+      finalItems = dedupeItems([...finalItems, {
+        id: 'item-unit', category: 'out_of_scope',
+        title: `${unitDeal.extraCount} extra ${unitDeal.unit}`,
+        client_quote: '', reason: 'Extra units beyond agreed scope, priced at deal unit rate.',
+        estimated_hours: 0, suggested_price: unitDeal.total,
+        value_price: unitDeal.total, value_rationale: 'Deal unit rate',
+        included: true, flat_fee: true, price_basis: 'deal_unit',
+        price_book_label: unitDeal.label,
+      }]);
+    }
+    if (bilingualCaptionsAsk && !scopeHasBilingualCaptions &&
+        !finalItems.some((i) => /caption/i.test(i.title))) {
+      const capPrice = Math.round(Number(hourlyRate) || 1000);
+      finalItems = dedupeItems([...finalItems, {
+        id: 'item-captions', category: 'out_of_scope',
+        title: 'Hindi + English captions', client_quote: '',
+        reason: 'Bilingual captions were not in the agreed scope.',
+        estimated_hours: 1, suggested_price: capPrice, value_price: capPrice,
+        value_rationale: 'Estimate: 1 hr at freelancer rate',
+        included: true, flat_fee: false, price_basis: 'estimate', price_book_label: '',
+      }]);
+    }
+
     const mediaUsed = provider === 'gemini' && mediaParts.length > 0;
     const sourceMode = mediaUsed && audioBase64
       ? 'live_audio'
@@ -356,7 +424,7 @@ Return ONLY valid JSON matching this exact schema:
       provider,
       warning,
       transcript: String(parsed.transcript || chatText || ''),
-      items: normalizedItems,
+      items: finalItems,
       replies: {
         friendly: parsed?.replies?.friendly || '',
         firm: parsed?.replies?.firm || '',

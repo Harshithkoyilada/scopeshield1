@@ -16,7 +16,8 @@ import {
   wantsHinglish, hinglishDraft, englishDraft, parsePriceEditIntent,
   priceEditConfirmation, isCaptionsAddRequest, isCaptionsRemoveRequest,
   captionsItem, rememberClientContext, recallClientContext, fallbackAnswer,
-  recoveryProof, clientPattern,
+  recoveryProof, clientPattern, deterministicIntent, receiptSnapshot,
+  dedupeAuditItems,
 } from '../utils/judgeProof';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
 import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE, buildHinglishExampleDraft } from '../utils/welcome';
@@ -117,7 +118,26 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const [hasReceipt, setHasReceipt] = useState(false);
   const [latestReceipt, setLatestReceipt] = useState(null);
   const [decisions, setDecisions] = useState([]);
-  const [clientRegistry, setClientRegistry] = useState({});
+  const [snapshots, setSnapshots] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem('scopeshield_chat_snapshots') || '[]'); } catch { return []; }
+  });
+  const snapshotsRef = useRef(snapshots);
+  const pushSnapshot = (receipt, label) => {
+    const snap = receiptSnapshot(receipt, workspace.taxRate, label);
+    if (!snap) return;
+    snapshotsRef.current = [...snapshotsRef.current.slice(-11), snap];
+    setSnapshots(snapshotsRef.current);
+    try { sessionStorage.setItem('scopeshield_chat_snapshots', JSON.stringify(snapshotsRef.current)); } catch { /* ignore */ }
+  };
+  const [clientRegistry, setClientRegistry] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem('scopeshield_chat_registry') || '{}'); } catch { return {}; }
+  });
+  const registryRef = useRef(clientRegistry);
+  const rememberClient = (ctx) => {
+    registryRef.current = rememberClientContext(registryRef.current, ctx);
+    setClientRegistry(registryRef.current);
+    try { sessionStorage.setItem('scopeshield_chat_registry', JSON.stringify(registryRef.current)); } catch { /* ignore */ }
+  };
   const addDecision = (d) => setDecisions((prev) => [...prev.slice(-11), d]);
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef(null);
@@ -201,7 +221,45 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     onOpenChange(false);
   };
 
-  const push = (msg) => setMessages((prev) => [...prev, { id: nextId(), ...msg }]);
+  const messagesRef = useRef(messages);
+  const latestReceiptRef = useRef(latestReceipt);
+  const push = (msg) => {
+    const next = [...messagesRef.current, { id: nextId(), ...msg }];
+    messagesRef.current = next;
+    setMessages(next);
+    try {
+      sessionStorage.setItem('scopeshield_chat_messages', JSON.stringify(
+        next.filter((m) => typeof m.text === 'string' || m.type === 'receipt').slice(-60)
+      ));
+    } catch { /* ignore */ }
+  };
+  // Restore prior chat (history print must be verbatim even after remount).
+  useEffect(() => {
+    if (messagesRef.current.length) return;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem('scopeshield_chat_messages') || '[]');
+      if (Array.isArray(saved) && saved.length) {
+        messagesRef.current = saved;
+        setMessages(saved);
+        const lastReceiptMsg = [...saved].reverse().find((m) => m.type === 'receipt' && m.receipt);
+        if (lastReceiptMsg) {
+          latestReceiptRef.current = lastReceiptMsg.receipt;
+          setLatestReceipt(lastReceiptMsg.receipt);
+          setHasReceipt(true);
+        }
+        welcomeShownRef.current = true;
+      }
+    } catch { /* ignore */ }
+    // Seed registry with loaded workspace client (incl. demo Rohan) so
+    // recall after a client switch never invents their deal.
+    if (workspace.clientName && workspace.deal) {
+      rememberClient({
+        clientName: workspace.clientName, deal: workspace.deal,
+        scope: workspace.scope, chat: workspace.chat,
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Browser-native TTS (speechSynthesis): no API, no key, ₹0.
   const speak = (text) => {
@@ -240,6 +298,25 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     speak(text);
   };
 
+  useEffect(() => { latestReceiptRef.current = latestReceipt; }, [latestReceipt]);
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
+
+  const effectiveReceipt = () => {
+    if (latestReceiptRef.current) return latestReceiptRef.current;
+    if (workspace.items?.length && (workspace.deal || draft.deal)) {
+      return {
+        auditId: 'workspace-receipt', deal: draft.deal || workspace.deal || 0,
+        rate: draft.rate || profileRate || workspace.rate || DEFAULT_RATE,
+        clientName: draft.clientName || workspace.clientName,
+        scope: draft.scope || workspace.scope || '',
+        chat: draft.chat || workspace.chat || '',
+        items: dedupeAuditItems(workspace.items), replies: null,
+        upiId: draft.upiId || workspace.upiId || '',
+      };
+    }
+    return null;
+  };
+
   const receiptTotals = (receipt) =>
     computeTotals({ deal: receipt.deal, items: receipt.items, taxRate: workspace.taxRate });
 
@@ -263,7 +340,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             'Audit request failed. Please retry.'
         );
       }
-      const items = Array.isArray(data.items) ? data.items : [];
+      const items = dedupeAuditItems(Array.isArray(data.items) ? data.items : []);
       const receipt = {
         auditId: d.auditId || `chat-${Date.now()}`, 
         deal: d.deal,
@@ -276,7 +353,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         replies: data.replies || null,
         upiId: d.upiId || workspace.upiId || '',
       };
+      if (latestReceiptRef.current) pushSnapshot(latestReceiptRef.current, 'before new audit');
       setHasReceipt(true);
+      latestReceiptRef.current = receipt;
       setLatestReceipt(receipt);
       setStage(null);
       setDraft({ rate: d.rate, upiId: receipt.upiId, clientName: receipt.clientName });
@@ -308,13 +387,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         replyAudit: data.reply_audit,
         provider: data.provider,
       });
-      setClientRegistry((prev) =>
-        rememberClientContext(prev, {
-          clientName: receipt.clientName, deal: receipt.deal,
-          scope: receipt.scope, chat: receipt.chat,
-          total: receiptTotals(receipt).grand,
-        })
-      );
+      rememberClient({
+        clientName: receipt.clientName, deal: receipt.deal,
+        scope: receipt.scope, chat: receipt.chat,
+        total: receiptTotals(receipt).grand,
+      });
+      if (items.length > 0 && !memorySummary) {
+        const totalsNow = receiptTotals(receipt);
+        const proof = recoveryProof({
+          clientName: receipt.clientName, extraThisReceipt: totalsNow.extraTotal,
+          advanceAmount: advanceFor(totalsNow.grand, advancePct), advancePct,
+          gateStatus: workspace.gateStatus,
+        });
+        if (proof.length) botSay(`Recovery proof: ${proof.join(' ')}`);
+      }
       if (items.length > 0 && memorySummary) {
         const totalsNow = receiptTotals(receipt);
         const proof = recoveryProof({
@@ -486,6 +572,8 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         : i
     );
     const receipt = { ...baseReceipt, items };
+    pushSnapshot(baseReceipt, `before price edit ${target.title}`);
+    latestReceiptRef.current = receipt;
     setLatestReceipt(receipt);
     setHasReceipt(true);
     setMessages((prev) => {
@@ -519,10 +607,20 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const applyReceiptItems = (items, confirmation) => {
-    if (!latestReceipt) return false;
-    const receipt = { ...latestReceipt, items };
+    const base = effectiveReceipt();
+    if (!base) return false;
+    pushSnapshot(base, 'before receipt items change');
+    const receipt = { ...base, items };
+    latestReceiptRef.current = receipt;
     setLatestReceipt(receipt);
-    setMessages((prev) => prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m)));
+    setHasReceipt(true);
+    setMessages((prev) => {
+      const has = prev.some((m) => m.type === 'receipt');
+      const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
+      const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+      messagesRef.current = next;
+      return next;
+    });
     onAuditSync?.({
       auditId: receipt.auditId, deal: receipt.deal, rate: receipt.rate,
       clientName: receipt.clientName, scope: receipt.scope, chat: receipt.chat,
@@ -571,30 +669,88 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const handleSend = async (rawText) => {
     const text = String(rawText || '').trim();
-    if (!text || typing) return;
+    if (!text) return;
     stopSpeaking();
-    const history = messages
+    const history = messagesRef.current
       .filter((m) => typeof m.text === 'string' && m.text.trim())
       .map((m) => ({ role: m.role, text: m.text }));
     push({ role: 'user', text });
     setInput('');
 
-    // 0) Deterministic judge-proof intents: do, don't ask. These never
-    //    wait on the LLM and never repeat an earlier explanation.
-    if (isGreetingOnly(text)) {
-      botSay(greetingReply({ freelancerName: profile.displayName }));
+    // 0) Deterministic judge-proof router FIRST, every message, before
+    //    intake parsing and before the LLM. Uses effective receipt
+    //    (chat or workspace), registry, snapshots, full messages.
+    const memoryClients = workspace.scopeMemory?.clients
+      ? Object.values(workspace.scopeMemory.clients).map((c) => {
+          const sum = summarizeClient(workspace.scopeMemory, c.name);
+          return { clientName: c.name, deal: sum?.lastDeal || null, scope: '', chat: sum?.lastAsk || '', total: null };
+        })
+      : [];
+    const effReceipt = effectiveReceipt();
+    const intent = deterministicIntent(text, {
+      receipt: effReceipt,
+      registry: registryRef.current,
+      snapshots: snapshotsRef.current,
+      messages: messagesRef.current,
+      freelancerName: profile.displayName,
+      advancePct,
+      taxRate: workspace.taxRate,
+      rate: effReceipt?.rate || profileRate || DEFAULT_RATE,
+      memoryClients,
+      scopeIncludesBilingualCaptions:
+        /caption/i.test(effReceipt?.scope || '') && /hindi/i.test(effReceipt?.scope || '') && /english/i.test(effReceipt?.scope || ''),
+    });
+    if (intent) {
+      if (intent.kind === 'price_edit' && intent.result) {
+        pushSnapshot(effReceipt, `before price edit ${intent.result.title}`);
+        const receipt = intent.result.receipt;
+        latestReceiptRef.current = receipt;
+        setLatestReceipt(receipt);
+        setHasReceipt(true);
+        setMessages((prev) => {
+          const has = prev.some((m) => m.type === 'receipt');
+          const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
+          const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+          messagesRef.current = next;
+          return next;
+        });
+        onAuditSync?.({
+          auditId: receipt.auditId, deal: receipt.deal, rate: receipt.rate,
+          clientName: receipt.clientName, scope: receipt.scope, chat: receipt.chat,
+          upiId: receipt.upiId, items: receipt.items, replies: receipt.replies, provider: 'nvidia',
+        });
+        addDecision(`Price edit: ${intent.result.title} ${intent.result.oldPrice} -> ${intent.result.newPrice}`);
+      }
+      if ((intent.kind === 'captions_add' || intent.kind === 'captions_remove') && intent.receipt) {
+        pushSnapshot(effReceipt, `before ${intent.kind}`);
+        const receipt = intent.receipt;
+        latestReceiptRef.current = receipt;
+        setLatestReceipt(receipt);
+        setHasReceipt(true);
+        setMessages((prev) => {
+          const has = prev.some((m) => m.type === 'receipt');
+          const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
+          const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+          messagesRef.current = next;
+          return next;
+        });
+        onAuditSync?.({
+          auditId: receipt.auditId, deal: receipt.deal, rate: receipt.rate,
+          clientName: receipt.clientName, scope: receipt.scope, chat: receipt.chat,
+          upiId: receipt.upiId, items: receipt.items, replies: receipt.replies, provider: 'nvidia',
+        });
+        addDecision(intent.kind === 'captions_add' ? 'Captions added priced' : 'Captions removed, receipt kept');
+      }
+      if (intent.kind === 'discount') addDecision('Discount floor given: max 10% off added scope, advance gate kept');
+      if (intent.kind === 'draft') addDecision('Reply draft given');
+      push({ role: 'bot', type: 'reply', text: intent.reply });
+      speak(intent.reply);
       return;
     }
-    if (isHistoryRequest(text)) {
-      push({
-        role: 'bot', type: 'reply',
-        text: formatChatHistory([...messages, { role: 'user', text }]),
-      });
-      return;
-    }
+    if (typing) return;
     if (/\b(what is|what's|tell me)\b[^.?!]{0,30}\b(upi|rate)\b/i.test(text) && !/client/i.test(text)) {
-      const knownRate = latestReceipt?.rate || draft.rate || profileRate || workspace.rate;
-      const knownUpi = latestReceipt?.upiId || draft.upiId || profile.upiId || workspace.upiId;
+      const knownRate = effReceipt?.rate || draft.rate || profileRate || workspace.rate;
+      const knownUpi = effReceipt?.upiId || draft.upiId || profile.upiId || workspace.upiId;
       const parts = [];
       if (/rate/i.test(text) && knownRate) parts.push(`your rate is ${formatCurrency(knownRate, 'INR')}/hr`);
       if (/upi/i.test(text) && knownUpi) parts.push(`your UPI ID is ${knownUpi}`);
@@ -602,68 +758,6 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         botSay(`From your saved details: ${parts.join(' and ')}.`);
         return;
       }
-    }
-    // Cross-client recall from registry (previous clients never erased).
-    const mentioned = Object.values(clientRegistry).filter((c) =>
-      new RegExp(`\\b${c.clientName.split(/\\s+/)[0]}\\b`, 'i').test(text)
-    );
-    if (mentioned.length && /\b(deal|asking|asked|scope|total|what was|what is)\b/i.test(text) && !parseRequirement(text).dealAmount) {
-      const lines = mentioned.map((c) => {
-        const isCurrent = latestReceipt && c.clientName.toLowerCase() === latestReceipt.clientName.toLowerCase();
-        return `${c.clientName}: deal ${c.deal ? formatCurrency(c.deal, 'INR') : 'unknown'}, scope ${c.scope || 'unknown'}, asking ${c.chat || 'unknown'}${isCurrent ? ' (current client)' : ' (previous client)'}.`;
-      });
-      botSay(lines.join(' '));
-      return;
-    }
-    if (latestReceipt && isDiscountRequest(text)) {
-      const t = receiptTotals(latestReceipt);
-      botSay(discountReply({
-        clientName: latestReceipt.clientName, deal: latestReceipt.deal,
-        extraTotal: t.extraTotal, taxAmt: t.taxAmt, advancePct,
-      }));
-      addDecision('Discount floor given: max 10% off added scope, advance gate kept');
-      return;
-    }
-    if (latestReceipt && isDraftRequest(text)) {
-      const t = receiptTotals(latestReceipt);
-      const draftText = wantsHinglish(text)
-        ? hinglishDraft({ clientName: latestReceipt.clientName, items: latestReceipt.items, extraTotal: t.extraTotal, grand: t.grand, advance: advanceFor(t.grand, advancePct), advancePct })
-        : englishDraft({ clientName: latestReceipt.clientName, items: latestReceipt.items, extraTotal: t.extraTotal, grand: t.grand, advance: advanceFor(t.grand, advancePct), advancePct });
-      push({ role: 'bot', type: 'reply', text: draftText });
-      addDecision(`${wantsHinglish(text) ? 'Hinglish' : 'English'} reply draft given`);
-      return;
-    }
-    const priceEditIntent = parsePriceEditIntent(text);
-    if (priceEditIntent && (latestReceipt || workspace.items?.length)) {
-      const result = applyPriceEdit(priceEditIntent);
-      if (result) {
-        botSay(priceEditConfirmation({ ...result, advancePct }));
-        addDecision(`Price edit: ${result.title} ${result.oldPrice} -> ${result.newPrice}`);
-        return;
-      }
-    }
-    if (latestReceipt && isCaptionsRemoveRequest(text)) {
-      const items = latestReceipt.items.filter((i) => !/caption/i.test(i.title));
-      if (items.length !== latestReceipt.items.length) {
-        applyReceiptItems(items, 'Removed Hindi + English captions; old receipt kept otherwise.');
-        addDecision('Captions removed, receipt kept');
-        return;
-      }
-      botSay('Captions are not on the current receipt, so nothing to remove.');
-      return;
-    }
-    if (latestReceipt && isCaptionsAddRequest(text)) {
-      if (latestReceipt.items.some((i) => /hindi \+ english captions/i.test(i.title))) {
-        botSay('Hindi + English captions are already on the receipt — not adding them twice.');
-        return;
-      }
-      const item = captionsItem(latestReceipt.rate || profileRate || DEFAULT_RATE);
-      applyReceiptItems(
-        [...latestReceipt.items, item],
-        `Added Hindi + English captions at ${formatCurrency(item.suggested_price, 'INR')} (estimate: 1 hr × ${formatCurrency(latestReceipt.rate || profileRate || DEFAULT_RATE, 'INR')}/hr).`
-      );
-      addDecision(`Captions added at estimate ${item.suggested_price}`);
-      return;
     }
 
     // 1) Deterministic parse FIRST, every message. Known fields merge in
@@ -676,17 +770,19 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     let base = { ...draft };
     if (explicitRequirement) {
       // Remember previous client separately before switching context.
-      if (latestReceipt) {
-        setClientRegistry((prev) => rememberClientContext(prev, {
-          clientName: latestReceipt.clientName, deal: latestReceipt.deal,
-          scope: latestReceipt.scope, chat: latestReceipt.chat,
-          total: receiptTotals(latestReceipt).grand,
-        }));
-      } else if (workspace.clientName && workspace.deal && !workspace.isDemoPreset) {
-        setClientRegistry((prev) => rememberClientContext(prev, {
+      const prevReceipt = latestReceiptRef.current;
+      if (prevReceipt) {
+        rememberClient({
+          clientName: prevReceipt.clientName, deal: prevReceipt.deal,
+          scope: prevReceipt.scope, chat: prevReceipt.chat,
+          total: receiptTotals(prevReceipt).grand,
+        });
+      }
+      if (workspace.clientName && workspace.deal) {
+        rememberClient({
           clientName: workspace.clientName, deal: workspace.deal,
           scope: workspace.scope, chat: workspace.chat,
-        }));
+        });
       }
       if (parsed.clientName) addDecision(`Client context: ${parsed.clientName}`);
       // New explicit deal+scope+ask replaces any demo-preset/draft state;
@@ -1045,15 +1141,16 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                 advancePct,
                 gateStatus: workspace.gateStatus,
               });
-              return proof.length ? (
+              const proofLines = proof.length ? proof : [`Advance pending: ${formatCurrency(advanceAmount, 'INR')} (${advancePct}%) to start work — not collected yet.`];
+              return (
                 <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-[#92400E]">Recovery proof</p>
-                  {proof.map((line) => (
+                  {proofLines.map((line) => (
                     <p key={line} className="text-[11px] text-[#78350F] mt-0.5">{line}</p>
                   ))}
                   <p className="text-[11px] text-[#78350F] mt-0.5">{clientPattern(summary)}</p>
                 </div>
-              ) : null;
+              );
             })()}
           </dl>
           {qr ? (
