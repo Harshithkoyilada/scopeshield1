@@ -16,11 +16,16 @@ import {
   wantsHinglish, hinglishDraft, englishDraft, parsePriceEditIntent,
   priceEditConfirmation, isCaptionsAddRequest, isCaptionsRemoveRequest,
   captionsItem, rememberClientContext, recallClientContext, fallbackAnswer,
-  recoveryProof, clientPattern, deterministicIntent, receiptSnapshot,
+  recoveryProof, deterministicIntent, receiptSnapshot,
   dedupeAuditItems,
 } from '../utils/judgeProof';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from '../utils/receipt';
 import { buildWelcome, shouldShowWelcomeChips, HINGLISH_EXAMPLE, buildHinglishExampleDraft } from '../utils/welcome';
+import {
+  createDiscussionId, isNewDiscussionRequest, isHistoricalAsk, discussionLabel,
+  freshDiscussionState, archiveDiscussion, isSameDiscussion,
+  markReceiptMessagesArchived, updateLatestReceiptMessage, FRESH_GREETING,
+} from '../utils/discussion';
 
 const DISMISS_KEY = 'scopeshield_chat_dismissed';
 const DEFAULT_RATE = 1000;
@@ -118,6 +123,16 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const [hasReceipt, setHasReceipt] = useState(false);
   const [latestReceipt, setLatestReceipt] = useState(null);
   const [decisions, setDecisions] = useState([]);
+  const [discussionId, setDiscussionId] = useState(() => {
+    try { return sessionStorage.getItem('scopeshield_discussion_id') || createDiscussionId(); }
+    catch { return createDiscussionId(); }
+  });
+  const discussionIdRef = useRef(discussionId);
+  // After New discussion / new deal, workspace still shows the OLD receipt;
+  // never resurrect it as the current discussion.
+  const [ignoreWorkspaceReceipt, setIgnoreWorkspaceReceipt] = useState(false);
+  const ignoreWorkspaceRef = useRef(false);
+  const [showChips, setShowChips] = useState(true);
   const [snapshots, setSnapshots] = useState(() => {
     try { return JSON.parse(sessionStorage.getItem('scopeshield_chat_snapshots') || '[]'); } catch { return []; }
   });
@@ -139,6 +154,59 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     try { sessionStorage.setItem('scopeshield_chat_registry', JSON.stringify(registryRef.current)); } catch { /* ignore */ }
   };
   const addDecision = (d) => setDecisions((prev) => [...prev.slice(-11), d]);
+
+  // Start a FRESH discussion: archive current to registry (recall only),
+  // reset receipt/snapshots/decisions/stage/draft. Only rate/UPI carry.
+  const startFreshDiscussion = ({ clearMessages = false } = {}) => {
+    const current = latestReceiptRef.current;
+    if (current) {
+      registryRef.current = archiveDiscussion(registryRef.current, current, workspace.taxRate);
+      setClientRegistry(registryRef.current);
+      try { sessionStorage.setItem('scopeshield_chat_registry', JSON.stringify(registryRef.current)); } catch { /* ignore */ }
+    }
+    const fresh = freshDiscussionState({
+      rate: draft.rate || profileRate || null,
+      upiId: draft.upiId || profile.upiId || workspace.upiId || '',
+    });
+    discussionIdRef.current = fresh.discussionId;
+    setDiscussionId(fresh.discussionId);
+    try { sessionStorage.setItem('scopeshield_discussion_id', fresh.discussionId); } catch { /* ignore */ }
+    snapshotsRef.current = [];
+    setSnapshots([]);
+    try { sessionStorage.setItem('scopeshield_chat_snapshots', '[]'); } catch { /* ignore */ }
+    setDecisions([]);
+    latestReceiptRef.current = null;
+    setLatestReceipt(null);
+    setHasReceipt(false);
+    setStage(null);
+    setLastDraft(null);
+    setDraft(fresh.draft);
+    ignoreWorkspaceRef.current = true;
+    setIgnoreWorkspaceReceipt(true);
+    setChipsUsed(false);
+    setShowChips(true);
+    if (clearMessages) {
+      const greeting = [{ id: nextId(), role: 'bot', text: FRESH_GREETING }];
+      messagesRef.current = greeting;
+      setMessages(greeting);
+      try { sessionStorage.setItem('scopeshield_chat_messages', JSON.stringify(greeting)); } catch { /* ignore */ }
+    } else {
+      const marked = markReceiptMessagesArchived(messagesRef.current);
+      messagesRef.current = marked;
+      setMessages(marked);
+    }
+    return fresh;
+  };
+
+  const handleNewDiscussion = () => {
+    if (latestReceiptRef.current &&
+        !window.confirm('Start a new discussion? Current receipt is archived separately and a fresh receipt starts.')) {
+      return;
+    }
+    stopSpeaking();
+    startFreshDiscussion({ clearMessages: true });
+    inputRef.current?.focus();
+  };
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef(null);
   const [ttsOn, setTtsOn] = useState(() => {
@@ -248,6 +316,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
           setHasReceipt(true);
         }
         welcomeShownRef.current = true;
+        if (saved.some((m) => m.role === 'user')) setShowChips(false);
       }
     } catch { /* ignore */ }
     // Seed registry with loaded workspace client (incl. demo Rohan) so
@@ -303,6 +372,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const effectiveReceipt = () => {
     if (latestReceiptRef.current) return latestReceiptRef.current;
+    if (ignoreWorkspaceRef.current) return null;
     if (workspace.items?.length && (workspace.deal || draft.deal)) {
       return {
         auditId: 'workspace-receipt', deal: draft.deal || workspace.deal || 0,
@@ -342,7 +412,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       }
       const items = dedupeAuditItems(Array.isArray(data.items) ? data.items : []);
       const receipt = {
-        auditId: d.auditId || `chat-${Date.now()}`, 
+        discussionId: d.discussionId || discussionIdRef.current,
+        // Stable per discussion: re-audit updates Scope Memory, never double-counts.
+        auditId: d.auditId || `chat-${d.discussionId || discussionIdRef.current}`,
         deal: d.deal,
         rate: d.rate,
         clientName: d.clientName || workspace.clientName,
@@ -353,12 +425,19 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         replies: data.replies || null,
         upiId: d.upiId || workspace.upiId || '',
       };
-      if (latestReceiptRef.current) pushSnapshot(latestReceiptRef.current, 'before new audit');
+      // Snapshot only within the SAME discussion; a new discussion's
+      // receipt is fresh and old totals must not leak into total-before.
+      if (latestReceiptRef.current &&
+          latestReceiptRef.current.discussionId === receipt.discussionId) {
+        pushSnapshot(latestReceiptRef.current, 'before re-audit');
+      }
+      ignoreWorkspaceRef.current = false;
+      setIgnoreWorkspaceReceipt(false);
       setHasReceipt(true);
       latestReceiptRef.current = receipt;
       setLatestReceipt(receipt);
       setStage(null);
-      setDraft({ rate: d.rate, upiId: receipt.upiId, clientName: receipt.clientName });
+      setDraft({ rate: d.rate, upiId: receipt.upiId, clientName: receipt.clientName, discussionId: receipt.discussionId });
       if (items.length === 0) {
         botSay(
           'Audit ran but found no distinct extra requests in that ask. Try adding exactly what the client wants changed or added.'
@@ -392,7 +471,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         scope: receipt.scope, chat: receipt.chat,
         total: receiptTotals(receipt).grand,
       });
-      if (items.length > 0 && !memorySummary) {
+      if (items.length > 0) {
+        // Current-discussion recovery proof only. Historical Scope Memory
+        // totals are NOT brought in unless the user explicitly asks.
         const totalsNow = receiptTotals(receipt);
         const proof = recoveryProof({
           clientName: receipt.clientName, extraThisReceipt: totalsNow.extraTotal,
@@ -400,21 +481,6 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
           gateStatus: workspace.gateStatus,
         });
         if (proof.length) botSay(`Recovery proof: ${proof.join(' ')}`);
-      }
-      if (items.length > 0 && memorySummary) {
-        const totalsNow = receiptTotals(receipt);
-        const proof = recoveryProof({
-          clientName: receipt.clientName,
-          extraThisReceipt: totalsNow.extraTotal,
-          monthExtraPriced: memorySummary.monthExtraPriced,
-          clientExtraPriced: memorySummary.extraWorkPriced,
-          advanceAmount: advanceFor(totalsNow.grand, advancePct),
-          advancePct,
-          gateStatus: workspace.gateStatus,
-        });
-        botSay(
-          `Scope Memory: ${receipt.clientName} — ${memorySummary.extrasCount} extra asks priced, ${formatCurrency(memorySummary.extraWorkPriced, 'INR')} extra work priced so far (saved on this device). ${clientPattern(memorySummary)} ${proof.join(' ')}`
-        );
       }
       // Onboarding: offer once per session to save rate/UPI as profile
       // defaults, only when no profile rate/UPI is saved yet.
@@ -485,15 +551,17 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   // questions get answered from memory instead of restarting intake.
   // The rule-based intake parser below is only an offline/error fallback.
 
-  const chatState = (draftOverride) => {
+  const chatState = (draftOverride, userText = '') => {
     const r = latestReceipt;
     const d = draftOverride || draft;
+    const useWorkspace = !ignoreWorkspaceRef.current;
+    const historical = isHistoricalAsk(userText);
     const totals = r
       ? receiptTotals(r)
-      : workspace.items?.length
+      : useWorkspace && workspace.items?.length
         ? computeTotals({ deal: d.deal || workspace.deal || 0, items: workspace.items, taxRate: workspace.taxRate })
         : null;
-    const clientForMemory = r?.clientName || d.clientName || workspace.clientName || '';
+    const clientForMemory = r?.clientName || d.clientName || (useWorkspace ? workspace.clientName : '') || '';
     return {
       profile: {
         displayName: profile.displayName || '',
@@ -503,7 +571,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         advancePct,
       },
       priceBook: workspace.priceBook || [],
-      memory: workspace.scopeMemory
+      // Historical data leaves the device ONLY on explicit historical ask.
+      includeHistorical: historical,
+      discussion: {
+        id: discussionIdRef.current,
+        label: discussionLabel({ receipt: r, draft: d }),
+      },
+      memory: historical && workspace.scopeMemory
         ? memorySummaryForChat(workspace.scopeMemory, clientForMemory)
         : null,
       advance: totals
@@ -514,19 +588,23 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             status: workspace.gateStatus || 'awaiting_approval',
           }
         : null,
-      previousClients: Object.values(clientRegistry),
+      previousClients: historical
+        ? Object.values(clientRegistry).filter(
+            (c) => c.clientName.toLowerCase() !== String(r?.clientName || d.clientName || '').toLowerCase()
+          )
+        : [],
       decisions,
-      clientName: r?.clientName || d.clientName || workspace.clientName || '',
+      clientName: r?.clientName || d.clientName || (useWorkspace ? workspace.clientName : '') || '',
       freelancerName: profile.displayName || workspace.freelancerName || '',
-      isDemoPreset: Boolean(workspace.isDemoPreset) && !r,
+      isDemoPreset: Boolean(workspace.isDemoPreset) && !r && useWorkspace,
       stateSource: r ? 'user_deal' : workspace.stateSource || (workspace.isDemoPreset ? 'demo_preset' : 'user_deal'),
       presetLabel: workspace.presetLabel || '',
-      deal: r?.deal || d.deal || workspace.deal || null,
+      deal: r?.deal || d.deal || (useWorkspace ? workspace.deal : null) || null,
       rate: r?.rate || d.rate || workspace.rate || profileRate || null,
       upi: r?.upiId || d.upiId || workspace.upiId || null,
-      scope: r?.scope || d.scope || workspace.scope || '',
-      clientAsk: r?.chat || d.chat || workspace.chat || '',
-      items: r?.items || workspace.items || [],
+      scope: r?.scope || d.scope || (useWorkspace ? workspace.scope : '') || '',
+      clientAsk: r?.chat || d.chat || (useWorkspace ? workspace.chat : '') || '',
+      items: r?.items || (useWorkspace ? workspace.items : []) || [],
       totals: totals
         ? { extraTotal: totals.extraTotal, taxAmt: totals.taxAmt, grand: totals.grand }
         : { extraTotal: 0, taxAmt: 0, grand: 0 },
@@ -536,11 +614,14 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const mergeFields = (base, fields = {}) => mergeIntakeState(base, fields);
 
   const applyUpi = (upiId) => {
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.type === 'receipt' ? { ...m, receipt: { ...m.receipt, upiId } } : m
-      )
-    );
+    setMessages((prev) => {
+      const current = latestReceiptRef.current;
+      const next = current
+        ? updateLatestReceiptMessage(prev, { ...current, upiId })
+        : prev;
+      messagesRef.current = next;
+      return next;
+    });
     setLatestReceipt((r) => (r ? { ...r, upiId } : r));
     setDraft((d) => ({ ...d, upiId }));
     onUpiChange?.(upiId);
@@ -577,11 +658,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     setLatestReceipt(receipt);
     setHasReceipt(true);
     setMessages((prev) => {
-      const hasReceiptMsg = prev.some((m) => m.type === 'receipt');
-      const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
-      return hasReceiptMsg
-        ? updated
-        : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+      const next = updateLatestReceiptMessage(prev, receipt);
+      messagesRef.current = next;
+      return next;
     });
     onAuditSync?.({
       auditId: receipt.auditId,
@@ -615,9 +694,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     setLatestReceipt(receipt);
     setHasReceipt(true);
     setMessages((prev) => {
-      const has = prev.some((m) => m.type === 'receipt');
-      const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
-      const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+      const next = updateLatestReceiptMessage(prev, receipt);
       messagesRef.current = next;
       return next;
     });
@@ -676,6 +753,12 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       .map((m) => ({ role: m.role, text: m.text }));
     push({ role: 'user', text });
     setInput('');
+    if (isNewDiscussionRequest(text)) {
+      startFreshDiscussion();
+      botSay(FRESH_GREETING);
+      return;
+    }
+    setShowChips(false);
 
     // 0) Deterministic judge-proof router FIRST, every message, before
     //    intake parsing and before the LLM. Uses effective receipt
@@ -697,6 +780,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       taxRate: workspace.taxRate,
       rate: effReceipt?.rate || profileRate || DEFAULT_RATE,
       memoryClients,
+      memorySummary: workspace.scopeMemory
+        ? memorySummaryForChat(workspace.scopeMemory, effReceipt?.clientName || draft.clientName || workspace.clientName || '')
+        : null,
       scopeIncludesBilingualCaptions:
         /caption/i.test(effReceipt?.scope || '') && /hindi/i.test(effReceipt?.scope || '') && /english/i.test(effReceipt?.scope || ''),
     });
@@ -708,9 +794,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         setLatestReceipt(receipt);
         setHasReceipt(true);
         setMessages((prev) => {
-          const has = prev.some((m) => m.type === 'receipt');
-          const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
-          const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+          const next = updateLatestReceiptMessage(prev, receipt);
           messagesRef.current = next;
           return next;
         });
@@ -728,9 +812,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         setLatestReceipt(receipt);
         setHasReceipt(true);
         setMessages((prev) => {
-          const has = prev.some((m) => m.type === 'receipt');
-          const updated = prev.map((m) => (m.type === 'receipt' ? { ...m, receipt } : m));
-          const next = has ? updated : [...updated, { id: nextId(), role: 'bot', type: 'receipt', receipt }];
+          const next = updateLatestReceiptMessage(prev, receipt);
           messagesRef.current = next;
           return next;
         });
@@ -768,7 +850,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       scopeHasDeliverable(parsed.originalScope) && parsed.clientChat
     );
     let base = { ...draft };
-    if (explicitRequirement) {
+    if (explicitRequirement && !isSameDiscussion(latestReceiptRef.current, parsed)) {
+      // New client/deal = NEW discussion: archive previous, fresh receipt,
+      // snapshots/decisions cleared — old math never added to new.
+      const fresh = startFreshDiscussion();
+      base = { rate: draft.rate, upiId: draft.upiId, discussionId: fresh.discussionId };
+      botSay('New discussion — fresh receipt. Previous discussion is archived separately; its numbers are not added here.');
+    } else if (explicitRequirement) {
       // Remember previous client separately before switching context.
       const prevReceipt = latestReceiptRef.current;
       if (prevReceipt) {
@@ -787,10 +875,11 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       if (parsed.clientName) addDecision(`Client context: ${parsed.clientName}`);
       // New explicit deal+scope+ask replaces any demo-preset/draft state;
       // only rate/UPI carry over. Preset client/title never leak in.
-      base = { rate: draft.rate, upiId: draft.upiId };
+      base = { rate: draft.rate, upiId: draft.upiId, discussionId: discussionIdRef.current };
     } else if (hasReceipt && !stage && (parsed.dealAmount || parsed.originalScope)) {
-      // New requirement after a receipt: keep rate/UPI/client, fresh deal/scope/ask.
-      base = { rate: draft.rate, upiId: draft.upiId, clientName: draft.clientName };
+      // New deal after a receipt (partial requirement): fresh discussion too.
+      const fresh = startFreshDiscussion();
+      base = { rate: draft.rate, upiId: draft.upiId, discussionId: fresh.discussionId };
     }
     let merged = mergeIntakeState(base, parsed);
     if (explicitRequirement && workspace.isDemoPreset && !merged.clientName) {
@@ -828,7 +917,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     try {
       const { res, data } = await postJson('/api/chat', {
         messages: history,
-        state: chatState(merged),
+        state: chatState(merged, text),
         userMessage: text,
       });
       if (!res.ok) {
@@ -843,7 +932,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         guardReplyAgainstKnownFields(data.reply, merged),
         history.filter((m) => m.role === 'bot').map((m) => m.text),
         text
-      ) || fallbackAnswer(text, chatState(merged)) || 'Done — receipt above has the current numbers.';
+      ) || fallbackAnswer(text, chatState(merged, text)) || 'Done — receipt above has the current numbers.';
 
       if (
         (data.action === 'audit' || shouldAudit({ ...merged, stage, hasReceipt }, text)) &&
@@ -882,7 +971,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         await fallbackIntake(text);
         return;
       }
-      const fallback = fallbackAnswer(text, chatState(merged));
+      const fallback = fallbackAnswer(text, chatState(merged, text));
       if (fallback) {
         botSay(fallback);
         return;
@@ -1028,13 +1117,15 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   const handleWelcomeChip = async (id) => {
     setChipsUsed(true);
+    setShowChips(false);
     if (id === 'hinglish') {
       if (typing) return;
       stopSpeaking();
       push({ role: 'user', text: HINGLISH_EXAMPLE });
       setInput('');
       setStage(null);
-      const d = buildHinglishExampleDraft({ profile, upiId: workspace.upiId });
+      const fresh = startFreshDiscussion();
+      const d = { ...buildHinglishExampleDraft({ profile, upiId: workspace.upiId }), discussionId: fresh.discussionId };
       setDraft(d);
       setTyping(true);
       try {
@@ -1054,7 +1145,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     }
   };
 
-  const renderReceipt = (receipt) => {
+  const renderReceipt = (receipt, archived = false) => {
     const { extras, extraTotal, taxAmt, grand } = receiptTotals(receipt);
     const advanceAmount = advanceFor(grand, advancePct);
     const qr = receipt.upiId
@@ -1067,7 +1158,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             <span className="text-[11px] font-bold uppercase tracking-wider text-[#5C636E]">
               Receipt
             </span>
-            <span className="font-mono text-[11px] text-[#5C636E]">#{workspace.quoteNo}</span>
+            <span className="font-mono text-[11px] text-[#5C636E]">
+              {archived ? 'Archived discussion — separate, not in current total' : `#${workspace.quoteNo}`}
+            </span>
           </div>
           <dl className="mt-3 space-y-2 text-[13px]">
             <div className="flex justify-between gap-3">
@@ -1129,14 +1222,11 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </div>
             <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, advancePct, 'INR')}. Work starts after client approves and advance is confirmed.</p>
             {(() => {
-              const summary = workspace.scopeMemory
-                ? summarizeClient(workspace.scopeMemory, receipt.clientName)
-                : null;
+              // Current-discussion recovery proof only; historical totals
+              // appear only when the user explicitly asks for history.
               const proof = recoveryProof({
                 clientName: receipt.clientName,
                 extraThisReceipt: extraTotal,
-                monthExtraPriced: summary?.monthExtraPriced,
-                clientExtraPriced: summary?.extraWorkPriced,
                 advanceAmount,
                 advancePct,
                 gateStatus: workspace.gateStatus,
@@ -1144,11 +1234,10 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               const proofLines = proof.length ? proof : [`Advance pending: ${formatCurrency(advanceAmount, 'INR')} (${advancePct}%) to start work — not collected yet.`];
               return (
                 <div className="rounded-xl bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2">
-                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#92400E]">Recovery proof</p>
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#92400E]">Recovery proof — this discussion</p>
                   {proofLines.map((line) => (
                     <p key={line} className="text-[11px] text-[#78350F] mt-0.5">{line}</p>
                   ))}
-                  <p className="text-[11px] text-[#78350F] mt-0.5">{clientPattern(summary)}</p>
                 </div>
               );
             })()}
@@ -1264,6 +1353,19 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </button>
           </div>
 
+          <div className="flex items-center gap-2 bg-white border-b border-[#E5E3DC] px-3.5 py-2 shrink-0">
+            <span className="flex-1 min-w-0 truncate rounded-full bg-[#F0FDF4] border border-[#BBF7D0] px-3 py-1.5 text-[11px] font-bold text-[#065F46]">
+              {discussionLabel({ receipt: latestReceipt, draft })}
+            </span>
+            <button
+              type="button"
+              onClick={handleNewDiscussion}
+              className="min-h-[44px] shrink-0 rounded-full bg-[#111315] text-white px-3.5 text-[11px] font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+            >
+              New discussion
+            </button>
+          </div>
+
           <div
             ref={scrollRef}
             role="log"
@@ -1274,7 +1376,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             {messages.map((m) => (
               <div key={m.id} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
                 {m.type === 'receipt' ? (
-                  <div className="w-full max-w-[92%]">{renderReceipt(m.receipt)}</div>
+                  <div className="w-full max-w-[92%]">{renderReceipt(m.receipt, m.archived)}</div>
                 ) : m.type === 'saveProfile' ? (
                   <div className="max-w-[92%] rounded-2xl rounded-bl-md bg-white border border-[#E5E3DC] px-3.5 py-3 text-[13px] leading-relaxed text-[#111315]">
                     <p>{m.text}</p>
@@ -1397,7 +1499,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               </div>
             )}
 
-            {shouldShowWelcomeChips(messages, chipsUsed) && !typing && !greetingTyping && messages.length > 0 && (
+            {(showChips || shouldShowWelcomeChips(messages, chipsUsed)) && !typing && !greetingTyping && messages.length > 0 && (
               <div className="flex flex-wrap gap-2 pt-1" aria-label="Suggested actions">
                 {welcome.chips.map((chip) => (
                   <button

@@ -120,6 +120,19 @@ function sanitizeReply(reply, state, previousAssistantTexts = [], userMessage = 
     return true;
   });
   out = kept.join(' ').trim();
+  // Topic isolation: historical numbers (Scope Memory / previous client /
+  // yesterday / month totals) are stripped unless user explicitly asked.
+  const historicalAsk =
+    /\b(history|memory|pattern|previous|earlier|yesterday|last time|last month|this month|so far|till now)\b/i.test(userMessage) ||
+    /\bhow many extras\b/i.test(userMessage) || /\bextra work priced\b/i.test(userMessage) ||
+    /\bwhat was\b[^.?!]{0,40}\b(deal|total|scope)\b/i.test(userMessage);
+  if (!historicalAsk && out) {
+    const parts = out.split(/(?<=[.?!])\s+/).filter(Boolean);
+    const filtered = parts.filter(
+      (x) => !/\b(scope memory|previous client|archived discussion|yesterday|last time|this month|so far on this device|extra work priced so far)\b/i.test(x)
+    );
+    if (filtered.length) out = filtered.join(' ').trim();
+  }
   // Rush math is deterministic: replace any model-written rush sentence with
   // precomputed numbers (model once added fee to added scope, not total).
   const t = state?.totals || {};
@@ -201,6 +214,10 @@ function sanitizeState(raw) {
         total: cleanNumber(c.total, 100000000),
       }))
       .filter((c) => c.clientName),
+    discussion: s.discussion && typeof s.discussion === 'object' && !Array.isArray(s.discussion)
+      ? { id: cleanString(s.discussion.id, 80), label: cleanString(s.discussion.label, 160) }
+      : null,
+    includeHistorical: Boolean(s.includeHistorical),
     decisions: (Array.isArray(s.decisions) ? s.decisions : [])
       .map((d) => cleanString(d, 160))
       .filter(Boolean)
@@ -250,16 +267,18 @@ function buildContextPack(state, messages) {
     'PRICING RULES: one price per item; price-book flat fee when matched, else hours x rate; covered revision fixes are free; added scope = sum of included lines; GST on added scope only; advance % of updated total; rush fee is % of added scope, new total = receipt total + rush fee; discount floor max 10% off added scope, advance gate stays; posts priced as posts (deal unit rate), never silently as reels.',
     `FREELANCER: name=${state.freelancerName || state.profile?.displayName || '(not set)'}, rate=${state.rate || state.profile?.hourlyRate || 'default 1000'}/hr, UPI saved=${state.upi || state.profile?.upiId ? 'yes' : 'no'}, GST=${state.profile?.taxRate ?? 0}%, advance=${state.profile?.advancePct ?? 50}%.`,
     `PRICE BOOK: ${sanitizePriceBook(state.priceBook).slice(0, 15).map((e) => e.kind === 'flat' ? `${e.label}=₹${e.price}` : e.kind === 'covered' ? `${e.label}=free` : `${e.label}=+${e.percent}%`).join('; ') || '(empty)'}`,
+    `CURRENT DISCUSSION${state.discussion?.label ? ` (${state.discussion.label})` : ''} — the ONLY source for current receipt/total/advance math. One discussion = one client + deal + ask, fresh receipt:`,
     `CURRENT CLIENT: ${state.clientName || '(none)'}${state.isDemoPreset ? ' [DEMO PRESET sample, not a real saved client]' : ''}, deal=${state.deal || '(unknown)'}, scope=${(state.scope || '(unknown)').slice(0, 300)}, ask=${(state.clientAsk || '(none)').slice(0, 300)}.`,
-    `ITEMS: ${state.items.slice(0, 12).map((i) => `${i.title} [${i.category}] ₹${i.suggested_price}${i.included ? '' : ' excluded'}`).join('; ') || '(none yet)'}`,
-    `TOTALS: added=₹${state.totals.extraTotal}, tax=₹${state.totals.taxAmt}, total=₹${state.totals.grand}, rush25 fee=₹${state.totals.rushFee25} new total=₹${state.totals.rushNewTotal25}.`,
-    state.advance ? `ADVANCE: ${state.advance.pct}% = ₹${state.advance.amount}, status=${state.advance.status} (pending is NOT collected).` : 'ADVANCE: none yet.',
-    state.memory
-      ? `SCOPE MEMORY (${state.memory.clientName}): ${state.memory.audits} audits, ${state.memory.extrasCount} extra asks priced, ₹${state.memory.extraWorkPriced} extra work priced (NOT cash received), ${state.memory.freeCount} covered free, ${state.memory.rushCount} rush asks, ${state.memory.advanceConfirmedAudits} advances confirmed.`
-      : 'SCOPE MEMORY: no saved history for current client yet.',
-    state.previousClients.length
-      ? `PREVIOUS CLIENTS (recall only, do not mix with current): ${state.previousClients.map((c) => `${c.clientName} deal=₹${c.deal || '?'} scope=${c.scope.slice(0, 120)} ask=${c.chat.slice(0, 120)}`).join(' | ')}`
-      : 'PREVIOUS CLIENTS: none in this conversation.',
+    `ITEMS (current discussion only): ${state.items.slice(0, 12).map((i) => `${i.title} [${i.category}] ₹${i.suggested_price}${i.included ? '' : ' excluded'}`).join('; ') || '(none yet)'}`,
+    `TOTALS (current discussion only): added=₹${state.totals.extraTotal}, tax=₹${state.totals.taxAmt}, total=₹${state.totals.grand}, rush25 fee=₹${state.totals.rushFee25} new total=₹${state.totals.rushNewTotal25}.`,
+    state.advance ? `ADVANCE (current discussion): ${state.advance.pct}% = ₹${state.advance.amount}, status=${state.advance.status} (pending is NOT collected).` : 'ADVANCE: none yet.',
+    'ARCHIVED DISCUSSIONS — RECALL ONLY: archived numbers are FORBIDDEN in current receipt/total/advance math, never added, never summed with current. Mention historical numbers ONLY if the user explicitly asks about history/memory/pattern/previous/yesterday, and label them "Historical (separate, not added to the current receipt)".',
+    state.includeHistorical && state.memory
+      ? `ARCHIVED SCOPE MEMORY (${state.memory.clientName}): ${state.memory.audits} audits, ${state.memory.extrasCount} extra asks priced, ₹${state.memory.extraWorkPriced} extra work priced (NOT cash received), ${state.memory.freeCount} covered free, ${state.memory.rushCount} rush asks, ${state.memory.advanceConfirmedAudits} advances confirmed.`
+      : 'ARCHIVED SCOPE MEMORY: not included this turn (user did not ask for history) — do not mention historical totals.',
+    state.includeHistorical && state.previousClients.length
+      ? `ARCHIVED CLIENTS (recall only): ${state.previousClients.map((c) => `${c.clientName} deal=₹${c.deal || '?'} scope=${c.scope.slice(0, 120)} ask=${c.chat.slice(0, 120)}`).join(' | ')}`
+      : 'ARCHIVED CLIENTS: not included this turn — do not mention previous-client numbers.',
     state.decisions.length
       ? `DECISIONS ALREADY MADE (do not repeat/re-ask): ${state.decisions.join('; ')}`
       : 'DECISIONS ALREADY MADE: none yet.',
@@ -313,6 +332,12 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Conversation is too long. Start a shorter message.' });
   }
   const state = sanitizeState(body.state);
+  // Server derives historical intent too; client flag alone never gates it.
+  if (/\b(history|memory|pattern|previous|earlier|yesterday|last time|last month|this month|so far|till now)\b/i.test(userMessage) ||
+      /\bhow many extras\b/i.test(userMessage) || /\bextra work priced\b/i.test(userMessage) ||
+      /\bwhat was\b[^.?!]{0,40}\b(deal|total|scope)\b/i.test(userMessage)) {
+    state.includeHistorical = true;
+  }
 
   const prompt = `You are ScopeShield AI, a copilot for Indian freelancers who lose money to scope creep (client asks extra work free). Short, direct, warm replies. No AI slop words (delve, leverage, synergy, seamlessly).
 
@@ -347,7 +372,7 @@ ${buildContextPack(state, messages)}
 ${FEW_SHOT}
 
 STATE JSON (UPI withheld, presence only in context pack):
-${JSON.stringify({ ...state, upi: state.upi ? '(saved)' : null, profile: state.profile ? { ...state.profile, upiId: state.profile.upiId ? '(saved)' : null } : null }, null, 1)}
+${JSON.stringify({ ...state, upi: state.upi ? '(saved)' : null, profile: state.profile ? { ...state.profile, upiId: state.profile.upiId ? '(saved)' : null } : null, memory: state.includeHistorical ? state.memory : null, previousClients: state.includeHistorical ? state.previousClients : [] }, null, 1)}
 
 CONVERSATION SO FAR:
 ${messages.map((m) => `${m.role === 'user' ? 'You' : 'Assistant'}: ${m.text}`).join('\n') || '(none)'}
@@ -370,7 +395,8 @@ DECIDE what the freelancer wants:
 - Ask at most ONE question per reply, only when it blocks the next action.
 - DO, DON'T ASK: discount/costly -> give floor strategy + ready reply now; draft reply (any language) -> produce the draft now in that language; new extra ask (e.g. captions) -> price it / action audit, never "shall I add it?".
 - Never repeat a price explanation already given in this conversation unless the user asks that topic again. Answer the current intent only.
-- Client switch: a new client name + deal is a NEW client context; previous clients stay recallable from CONTEXT PACK, never merged. Posts are posts: price extra posts at deal unit rate (deal / scope posts), labelled, never as reels.
+- Client switch: a new client name + deal is a NEW discussion with a FRESH receipt; previous discussion is archived, recallable only on explicit ask, never merged or added. Posts are posts: price extra posts at deal unit rate (deal / scope posts), labelled, never as reels.
+- FRESH DISCUSSION ISOLATION: answer the current discussion only. Archived/historical numbers (Scope Memory, previous clients, yesterday, month totals) must NEVER be added into current added scope/total/advance, and must not be mentioned at all unless the user explicitly asks history/memory/pattern/previous — then label them historical and separate. Re-audit replaces items; never append old items.
 - Greeting only ("Hello"): greet + how can I help, one line. Do not dump demo asks, items, or rush math.
 
 Return ONLY valid JSON:

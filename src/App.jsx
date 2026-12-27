@@ -2040,8 +2040,9 @@ export default function App() {
             </span>
           </div>
           <p className="text-xs text-[#5C636E]">
-            Extra work priced is the added-scope amount from your audits — not cash received.
-            Cash counts only when you confirm an advance above.
+            Historical archive, separate from the current receipt — these totals are never
+            added to current added scope, total, or advance. Extra work priced is not cash
+            received; cash counts only when you confirm an advance above.
           </p>
           {listClientSummaries(scopeMemory).length === 0 ? (
             <p className="text-xs text-[#5C636E] py-4 text-center">
@@ -2085,7 +2086,7 @@ export default function App() {
                     {c.advanceConfirmedAudits === 1 ? '' : 's'} confirmed
                   </p>
                   <p className="text-[11px] text-[#3F4650]">
-                    Recovery proof: {formatCurrency(c.monthExtraPriced || 0, 'INR')} extra work priced this month
+                    Historical recovery proof (separate): {formatCurrency(c.monthExtraPriced || 0, 'INR')} extra work priced this month
                     {' '}· {formatCurrency(c.extraWorkPriced, 'INR')} priced so far (priced, not collected
                     unless advance confirmed).
                   </p>

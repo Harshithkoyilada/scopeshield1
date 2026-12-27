@@ -78,7 +78,7 @@ export function formatChatHistory(messages = []) {
         .filter((i) => i.category !== 'in_scope' && i.included !== false)
         .reduce((s, i) => s + (Number(i.suggested_price) || 0), 0);
       lines.push(
-        `Assistant: [Receipt — deal ${inr(deal)}, added scope ${inr(extra)}, total ${inr(deal + extra)}]`
+        `Assistant: [${m.archived ? 'Archived discussion receipt' : 'Receipt'} — deal ${inr(deal)}, added scope ${inr(extra)}, total ${inr(deal + extra)}${m.archived ? ' — separate, not in current total' : ''}]`
       );
       continue;
     }
@@ -288,7 +288,7 @@ export function fallbackAnswer(text, state = {}) {
     return `Current receipt total is ${inr(grand)} (deal ${inr(state.deal)} + added scope ${inr(extra)}).`;
   }
   if (/\bhow many extras|extra work priced|recovered|memory\b/.test(t) && state.memory) {
-    return `${state.memory.clientName}: ${state.memory.extrasCount} extra asks priced, ${inr(state.memory.extraWorkPriced)} extra work priced so far (priced, not cash received).`;
+    return `Historical (separate, not added to the current receipt): ${state.memory.clientName} — ${state.memory.extrasCount} extra asks priced, ${inr(state.memory.extraWorkPriced)} extra work priced so far (priced, not cash received).`;
   }
   return null;
 }
@@ -307,16 +307,20 @@ export function recoveryProof({
   const lines = [];
   if (extraThisReceipt > 0) {
     lines.push(
-      `Without ScopeShield this ${inr(extraThisReceipt)} extra work usually goes free. With it: priced on this receipt.`
+      `This discussion: without ScopeShield this ${inr(extraThisReceipt)} extra work usually goes free. With it: priced on this receipt only.`
     );
   }
+  // Historical totals are labelled separate and NEVER summed into the
+  // current receipt total/advance above.
   if (clientExtraPriced != null && clientExtraPriced > 0) {
     lines.push(
-      `${clientName || 'This client'}: ${inr(clientExtraPriced)} extra work priced so far on this device.`
+      `Historical (separate, not added to this receipt): ${clientName || 'this client'} ${inr(clientExtraPriced)} extra work priced so far on this device.`
     );
   }
   if (monthExtraPriced != null && monthExtraPriced > 0) {
-    lines.push(`This month for ${clientName || 'this client'}: ${inr(monthExtraPriced)} extra work priced.`);
+    lines.push(
+      `Historical (separate, not added to this receipt): this month for ${clientName || 'this client'} ${inr(monthExtraPriced)} extra work priced.`
+    );
   }
   if (advanceAmount > 0) {
     lines.push(
@@ -397,6 +401,14 @@ export function deterministicIntent(text, ctx = {}) {
     memoryClients = [],
   } = ctx;
   if (!t) return null;
+  if (/^(new discussion|new client|start fresh|fresh start|reset|start over|new receipt|fresh receipt)[.! ]*$/i.test(t) ||
+      /\b(start|begin|open)\s+(a\s+)?(new|fresh)\s+(discussion|client|receipt|chat)\b/i.test(t) ||
+      /\bnew discussion\b/i.test(t) || /\bstart fresh\b/i.test(t)) {
+    return {
+      kind: 'new_discussion',
+      reply: 'Fresh discussion started — previous numbers are archived separately and will not be added here. Tell me the new deal and what the client asked for.',
+    };
+  }
   if (isGreetingOnly(t)) return { kind: 'greeting', reply: greetingReply({ freelancerName }) };
   if (isHistoryRequest(t)) {
     return { kind: 'history', reply: formatChatHistory([...messages, { role: 'user', text: t }]) };
@@ -417,6 +429,17 @@ export function deterministicIntent(text, ctx = {}) {
     }
     return { kind: 'total_before', reply: 'No receipt yet, so there is no earlier total. Share the deal and client ask and I will price it.' };
   }
+  // Historical numbers ONLY on explicit ask, labelled separate.
+  const historicalAsk =
+    /\b(history|memory|pattern|previous|earlier|yesterday|last time|last month|this month|so far|till now)\b/i.test(t) ||
+    /\bhow many extras\b/i.test(t) || /\bextra work priced\b/i.test(t);
+  if (historicalAsk && ctx.memorySummary) {
+    const m = ctx.memorySummary;
+    return {
+      kind: 'historical',
+      reply: `Historical (separate, not added to the current receipt): ${m.clientName} — ${m.extrasCount} extra asks priced across ${m.audits} audits, ${inr(m.extraWorkPriced)} extra work priced so far (priced, not cash received). ${clientPattern(m)}`,
+    };
+  }
   // Cross-client recall from registry + Scope Memory clients.
   const known = [...Object.values(registry || {}), ...(memoryClients || [])];
   const mentioned = [];
@@ -430,7 +453,7 @@ export function deterministicIntent(text, ctx = {}) {
   if (mentioned.length && /\b(deal|asking|asked|scope|total|what was|what is)\b/i.test(t) && !looksLikeNewDeal) {
     const lines = mentioned.map((c) => {
       const isCurrent = receipt && c.clientName.toLowerCase() === String(receipt.clientName || '').toLowerCase();
-      return `${c.clientName}: deal ${c.deal ? inr(c.deal) : 'unknown'}${c.scope ? `, scope ${c.scope}` : ''}${c.chat ? `, asking ${c.chat}` : ''}${c.total ? `, total ${inr(c.total)}` : ''}${isCurrent ? ' (current client)' : ' (previous client)'}.`;
+      return `${c.clientName}: deal ${c.deal ? inr(c.deal) : 'unknown'}${c.scope ? `, scope ${c.scope}` : ''}${c.chat ? `, asking ${c.chat}` : ''}${c.total ? `, total ${inr(c.total)}` : ''}${isCurrent ? ' (current discussion)' : ' (archived discussion — separate, not added to current receipt)'}.`;
     });
     return { kind: 'recall', reply: lines.join(' ') };
   }
