@@ -316,6 +316,16 @@ export function agreedCounts(agreedText) {
 }
 
 export function itemQuantity(item, askText = '') {
+  // Already-split extra line: chargeable/extra quantity wins over the
+  // total ask quantity (agreed 2 + ask 3 => charge 1, never 3).
+  const chargeable = Number(item?.chargeable_quantity);
+  if (item?.category !== 'in_scope' && Number.isFinite(chargeable) && chargeable > 0) {
+    return Math.min(1000, Math.round(chargeable));
+  }
+  const extraQty = Number(item?.coverage?.extraQty);
+  if (item?.category !== 'in_scope' && Number.isFinite(extraQty) && extraQty > 0) {
+    return Math.min(1000, Math.round(extraQty));
+  }
   const explicit = Number(item?.quantity);
   if (Number.isFinite(explicit) && explicit > 0) return Math.min(1000, Math.round(explicit));
   const unit = unitOf(`${item?.title || ''} ${item?.client_quote || ''}`);
@@ -336,7 +346,15 @@ const isExtraWording = (item) =>
 export function applyAgreedCoverageLocal(items = [], agreedText = '', askText = '') {
   const counts = agreedCounts(agreedText);
   const mapped = (items || []).flatMap((item) => {
-    if (!item || item.category === 'in_scope' || item.coverage || Number(item.covered_quantity) > 0) return [item];
+    if (!item || item.category === 'in_scope' || item.coverage || Number(item.covered_quantity) > 0) {
+      // Normalize already-split extras so quantity = chargeable qty,
+      // not the total ask qty carried over from the audit line.
+      if (item && item.category !== 'in_scope') {
+        const q = itemQuantity(item, askText);
+        if (q !== item.quantity) return [{ ...item, quantity: q, chargeable_quantity: q }];
+      }
+      return [item];
+    }
     const unit = unitOf(`${item.title || ''} ${item.client_quote || ''}`);
     if (!unit || !counts[unit] || isExtraWording(item)) {
       const q = itemQuantity(item, askText);
