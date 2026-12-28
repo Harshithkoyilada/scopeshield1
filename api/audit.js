@@ -85,6 +85,25 @@ function unitDealPricing(scopeText, chatText, deal) {
   return null;
 }
 
+// Price book wins over deal-unit for the SAME deliverable, even when the
+// model's item title/quote misses the deliverable word (live bug: agreed
+// 2 reels ₹12,000, ask 3 total, extra priced ₹6,000 deal-unit ignoring
+// ₹1,800 price book). Different kind (posts vs reel book) keeps deal-unit.
+export function applyPriceBookToUnitDeal(unitDeal, priceBook = []) {
+  if (!unitDeal) return unitDeal;
+  const unitKind = detectDeliverableKind(unitDeal.unit);
+  const entry = (priceBook || []).find((e) =>
+    e && e.kind === 'flat' && Number(e.price) > 0 &&
+    detectDeliverableKind(e.label) === unitKind);
+  if (!entry) return unitDeal;
+  const unitPrice = Math.round(Number(entry.price));
+  return {
+    ...unitDeal, unitPrice, total: unitPrice * unitDeal.extraCount,
+    priceBookEntry: entry,
+    label: `${entry.label}: ${unitDeal.extraCount} × ₹${unitPrice.toLocaleString('en-IN')} (price book)`,
+  };
+}
+
 function dedupeItems(items) {
   const seen = new Set();
   return items.filter((item) => {
@@ -336,7 +355,8 @@ Return ONLY valid JSON matching this exact schema:
       throw new Error('Malformed JSON from model');
     }
 
-    const unitDeal = unitDealPricing(scopeText, chatText, originalDeal);
+    const unitDeal = applyPriceBookToUnitDeal(
+      unitDealPricing(scopeText, chatText, originalDeal), priceBook);
     let unitApplied = false;
     const bilingualCaptionsAsk = /caption/i.test(chatText) && /hindi/i.test(chatText) && /english/i.test(chatText);
     const scopeHasBilingualCaptions = /caption/i.test(scopeText) && /hindi/i.test(scopeText) && /english/i.test(scopeText);
@@ -479,6 +499,8 @@ Return ONLY valid JSON matching this exact schema:
         value_price: unitDeal.total, value_rationale: 'Deal unit rate',
         included: true, flat_fee: true, price_basis: 'deal_unit',
         price_book_label: unitDeal.label,
+        quantity: unitDeal.extraCount, unit_price: unitDeal.unitPrice,
+        ...(unitDeal.priceBookEntry ? { price_book_unit_price: unitDeal.unitPrice } : {}),
       }]);
     }
     if (bilingualCaptionsAsk && !scopeHasBilingualCaptions &&

@@ -441,6 +441,20 @@ export function deterministicIntent(text, ctx = {}) {
     }
     return { kind: 'total_before', reply: 'No receipt yet, so there is no earlier total. Share the deal and client ask and I will price it.' };
   }
+  // Pricing/total question = CURRENT receipt, never archived summary or
+  // registry recall (live bug). Explicit history words fall through below.
+  if (receipt && /\b(pricing|price|total|how much|charge|charges)\b/i.test(t) &&
+      !/\b(history|previous|earlier|yesterday|last time|last month|before)\b/i.test(t) &&
+      !parseFollowUpAdd(t) && !isDiscountRequest(t) && !parsePriceEditIntent(t) && !isDraftRequest(t)) {
+    const tot = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
+    const lines = (receipt.items || [])
+      .filter((i) => i.included !== false)
+      .map((i) => `${i.title}: ${i.category === 'in_scope' ? 'covered ₹0' : inr(itemPrice(i))}`);
+    return {
+      kind: 'current_pricing',
+      reply: `Current receipt pricing${receipt.clientName ? ` for ${receipt.clientName}` : ''}: deal ${inr(receipt.deal)}${lines.length ? `; ${lines.join('; ')}` : ''}; added scope ${inr(tot.extraTotal)}${tot.taxAmt ? ` + GST ${inr(tot.taxAmt)}` : ''}; total ${inr(tot.grand)}.`,
+    };
+  }
   // Historical numbers ONLY on explicit ask, labelled separate.
   const historicalAsk =
     /\b(history|memory|pattern|previous|earlier|yesterday|last time|last month|this month|so far|till now)\b/i.test(t) ||
