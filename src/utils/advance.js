@@ -21,15 +21,25 @@ export function gateStatusLabel(status) {
   }
 }
 
+export function clampAdvancePct(pct) {
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return 0;
+  return Math.min(100, Math.max(0, n));
+}
+
 export function advanceFor(total, pct = ADVANCE_PCT) {
   const t = Math.max(0, Number(total) || 0);
-  const p = Math.min(100, Math.max(0, Number(pct) || 0));
-  return Math.round((t * p) / 100);
+  return Math.round((t * clampAdvancePct(pct)) / 100);
 }
 
 export function advanceLabel(total, pct = ADVANCE_PCT, currency = 'INR') {
-  return `${pct}% of ${formatCurrency(total, currency)} = ${formatCurrency(
-    advanceFor(total, pct),
+  // Label uses the same clamped percent as the math, so it can never
+  // print "150% of ₹15,000 = ₹15,000".
+  const p = clampAdvancePct(pct);
+  const t = Math.max(0, Number(total) || 0);
+  const pctText = Number.isInteger(p) ? String(p) : String(Math.round(p * 10) / 10);
+  return `${pctText}% of ${formatCurrency(t, currency)} = ${formatCurrency(
+    advanceFor(t, p),
     currency
   )}`;
 }

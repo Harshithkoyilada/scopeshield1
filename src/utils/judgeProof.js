@@ -4,7 +4,7 @@
 // pure functions own those jobs; no network, no invented values.
 
 import { computeTotals, itemPrice } from './pricing.js';
-import { findFuzzyItem } from './intake.js';
+import { findFuzzyItem, parseFollowUpAdd, buildAddItem, discountItem, priceItemsWithPriceBook, signedTotals, lineAmount, matchPriceBookLocal } from './intake.js';
 
 export const inr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString('en-IN')}`;
 
@@ -49,10 +49,17 @@ export function isGreetingOnly(text) {
 }
 
 export function greetingReply({ freelancerName = '' } = {}) {
-  const name = String(freelancerName || '').trim().split(/\s+/)[0];
+  const name = String(freelancerName || '').trim();
   return name
-    ? `Hi ${name}! How can I help you? Tell me your deal and what the client asked for — I will price the extra work.`
-    : 'Hi! How can I help you? Tell me your deal and what the client asked for — I will price the extra work.';
+    ? `Hi ${name}! I'm ScopeShield AI assistant. How can I help you? Tell me your deal and what the client asked for — I will price the extra work.`
+    : "Hi! I'm ScopeShield AI assistant. How can I help you? Tell me your deal and what the client asked for — I will price the extra work.";
+}
+
+export function isIdentityRequest(text) {
+  return /\b(who are you|what are you|your name|are you (a )?(bot|ai|human)|introduce yourself)\b/i.test(String(text || ''));
+}
+export function identityReply() {
+  return "I'm ScopeShield AI assistant. I price extra client work beyond the agreed scope, show a receipt with the math, and draft the reply — I cannot edit videos or verify UPI payments.";
 }
 
 export function isHistoryRequest(text) {
@@ -362,7 +369,7 @@ export function dedupeAuditItems(items = []) {
 
 export function receiptSnapshot(receipt, taxRate = 0, label = '') {
   if (!receipt) return null;
-  const t = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+  const t = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
   return {
     label, clientName: receipt.clientName || '', deal: receipt.deal,
     extraTotal: t.extraTotal, taxAmt: t.taxAmt, grand: t.grand,
@@ -380,7 +387,7 @@ export function applyPriceEditToReceipt(receipt, edit, { advancePct = 50, taxRat
       : i
   );
   const next = { ...receipt, items };
-  const t = computeTotals({ deal: next.deal, items, taxRate });
+  const t = signedTotals({ deal: next.deal, items, taxRate }, computeTotals);
   return {
     receipt: next, title: target.title, oldPrice: itemPrice(target),
     newPrice: edit.newPrice, grand: t.grand, extraTotal: t.extraTotal,
@@ -393,7 +400,7 @@ export function deterministicIntent(text, ctx = {}) {
   const {
     receipt = null, registry = {}, snapshots = [], messages = [],
     freelancerName = '', advancePct = 50, taxRate = 0, rate = 1000,
-    memoryClients = [],
+    memoryClients = [], priceBook = [],
   } = ctx;
   if (!t) return null;
   if (/^(new discussion|new client|start fresh|fresh start|reset|start over|new receipt|fresh receipt)[.! ]*$/i.test(t) ||
@@ -404,6 +411,7 @@ export function deterministicIntent(text, ctx = {}) {
       reply: 'Fresh discussion started — previous numbers are archived separately and will not be added here. Tell me the new deal and what the client asked for.',
     };
   }
+  if (isIdentityRequest(t)) return { kind: 'identity', reply: identityReply() };
   if (isGreetingOnly(t)) return { kind: 'greeting', reply: greetingReply({ freelancerName }) };
   if (isHistoryRequest(t)) {
     return { kind: 'history', reply: formatChatHistory([...messages, { role: 'user', text: t }]) };
@@ -419,7 +427,7 @@ export function deterministicIntent(text, ctx = {}) {
       return { kind: 'total_before', reply: `Total before that change was ${inr(snap.grand)} (deal ${inr(snap.deal)} + added scope ${inr(snap.extraTotal)}).` };
     }
     if (receipt) {
-      const cur = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+      const cur = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
       return { kind: 'total_before', reply: `I do not have an earlier total saved; current total is ${inr(cur.grand)}.` };
     }
     return { kind: 'total_before', reply: 'No receipt yet, so there is no earlier total. Share the deal and client ask and I will price it.' };
@@ -456,14 +464,41 @@ export function deterministicIntent(text, ctx = {}) {
     kind: 'need_receipt',
     reply: `Share the deal and what the client asked for first — once the receipt is ready I will ${what} immediately, no need to ask again.`,
   });
+  const followUp = parseFollowUpAdd(t);
+  if (followUp && receipt) {
+    const before = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
+    if (followUp.kind === 'discount') {
+      const existing = (receipt.items || []).filter((i) => i.price_basis !== 'discount');
+      const baseExtra = signedTotals({ deal: receipt.deal, items: existing, taxRate }, computeTotals).extraTotal;
+      if (baseExtra <= 0) return { kind: 'discount_apply', reply: 'There is no added-scope amount to discount yet. Price the extra work first.' };
+      const items = [...existing, discountItem(followUp.pct, baseExtra)];
+      const next = { ...receipt, items };
+      const tot = signedTotals({ deal: next.deal, items, taxRate }, computeTotals);
+      return { kind: 'discount_apply', receipt: next, reply: `Applied ${followUp.pct}% discount on added scope for ${receipt.clientName || 'this client'}: ${inr(baseExtra)} → ${inr(tot.extraTotal)}. New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated — same client, same discussion.` };
+    }
+    const added = buildAddItem(followUp, { priceBook, rate: receipt.rate || rate });
+    if (added) {
+      const merged = followUp.kind === 'rush'
+        ? [...(receipt.items || []).filter((i) => i.price_basis !== 'rush'), added]
+        : [...(receipt.items || []), added];
+      // No askText here: the follow-up quantity belongs to the new line only,
+      // never to lines already on the receipt.
+      const items = priceItemsWithPriceBook(merged, priceBook, { rate: receipt.rate || rate });
+      const next = { ...receipt, items };
+      const tot = signedTotals({ deal: next.deal, items, taxRate }, computeTotals);
+      const addedNow = items[items.length - 1];
+      return { kind: 'add_item', receipt: next, reply: `Added ${addedNow.title} (${inr(lineAmount(addedNow))}) for ${receipt.clientName || 'this client'}. Total ${inr(before.grand)} → ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated — same client, same discussion.` };
+    }
+  }
+  if (followUp && !receipt) return needReceipt(followUp.kind === 'discount' ? 'apply that discount' : 'add that item');
   if (isDiscountRequest(t)) {
     if (!receipt) return needReceipt('give the discount floor and ready reply');
-    const tot = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+    const tot = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
     return { kind: 'discount', reply: discountReply({ clientName: receipt.clientName, deal: receipt.deal, extraTotal: tot.extraTotal, taxAmt: tot.taxAmt, advancePct }) };
   }
   if (isDraftRequest(t)) {
     if (!receipt) return needReceipt('draft the client reply');
-    const tot = computeTotals({ deal: receipt.deal, items: receipt.items, taxRate });
+    const tot = signedTotals({ deal: receipt.deal, items: receipt.items, taxRate }, computeTotals);
     const args = { clientName: receipt.clientName, items: receipt.items, extraTotal: tot.extraTotal, grand: tot.grand, advance: Math.round((tot.grand * advancePct) / 100), advancePct };
     return { kind: 'draft', reply: wantsHinglish(t) ? hinglishDraft(args) : englishDraft(args) };
   }
@@ -484,7 +519,7 @@ export function deterministicIntent(text, ctx = {}) {
       return { kind: 'captions_remove', reply: 'Captions are not on the current receipt, so nothing to remove.' };
     }
     const next = { ...receipt, items };
-    const tot = computeTotals({ deal: next.deal, items, taxRate });
+    const tot = signedTotals({ deal: next.deal, items, taxRate }, computeTotals);
     return { kind: 'captions_remove', receipt: next, reply: `Removed Hindi + English captions; old receipt kept otherwise. New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated.` };
   }
   if (isCaptionsAddRequest(t)) {
@@ -506,9 +541,15 @@ export function deterministicIntent(text, ctx = {}) {
     } else {
       items = [...(receipt.items || []), captionsItem(r)];
     }
-    const next = { ...receipt, items };
-    const tot = computeTotals({ deal: next.deal, items, taxRate });
-    return { kind: 'captions_add', receipt: next, reply: `Added Hindi + English captions at ${inr(r)} (estimate: 1 hr × ${inr(r)}/hr). New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated.` };
+    const bookEntry = matchPriceBookLocal('Hindi + English captions', priceBook);
+    const pricedItems = bookEntry?.kind === 'flat' && Number(bookEntry.price) > 0
+      ? priceItemsWithPriceBook(items, priceBook, { rate: r })
+      : items;
+    const next = { ...receipt, items: pricedItems };
+    const tot = signedTotals({ deal: next.deal, items: pricedItems, taxRate }, computeTotals);
+    const captionPrice = lineAmount(pricedItems.find((i) => /caption/i.test(i.title)) || {});
+    const basis = bookEntry?.kind === 'flat' ? 'flat fee from price book' : `estimate: 1 hr × ${inr(r)}/hr`;
+    return { kind: 'captions_add', receipt: next, reply: `Added Hindi + English captions at ${inr(captionPrice)} (${basis}). New total ${inr(tot.grand)}, advance (${advancePct}%) ${inr(Math.round((tot.grand * advancePct) / 100))}. Receipt above is updated.` };
   }
   return null;
 }

@@ -79,15 +79,18 @@ function sanitizeReply(reply, state, previousAssistantTexts = [], userMessage = 
   // Greeting / filler openers, wherever the template puts them at the start.
   out = out.replace(/^(namaste|hello|hi|hey|sure|of course|great question)[!.]\s+/i, '');
   out = out.replace(/^(namaste|hello|hi|hey)[!.]\s+/i, '');
-  // Identity intro is filler when a real answer follows it.
-  out = out.replace(/^I am ScopeShield AI[.!]\s+(?=\S)/i, '');
+  // Identity intro: kept only on identity asks (direct identity first);
+  // stripped as filler when a real answer follows a non-identity reply.
+  if (!/who are you|what are you|your name|introduce yourself/i.test(userMessage)) {
+    out = out.replace(/^I(?:'m| am) ScopeShield AI(?: assistant)?[.!]\s+(?=\S)/i, '');
+  }
   const clientFirst = (state?.clientName || '').trim().split(/\s+/)[0];
   if (clientFirst) {
     const esc = clientFirst.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(`^${esc} here[.!]?\\s*`, 'i'), '');
-    out = out.replace(new RegExp(`\\bI am ${esc}\\b[^.]*\\.\\s*`, 'i'), "I'm ScopeShield AI, your copilot. ");
+    out = out.replace(new RegExp(`\\bI am ${esc}\\b[^.]*\\.\\s*`, 'i'), "I'm ScopeShield AI assistant. ");
   }
-  out = out.replace(/\bI am the freelancer[^.]*\.\s*/i, "I'm ScopeShield AI, your copilot. ");
+  out = out.replace(/\bI am the freelancer[^.]*\.\s*/i, "I'm ScopeShield AI assistant. ");
   out = out.replace(/\bsave recovery data\b/gi, 'track extra work priced');
   // Sentence-level pass: drop echo sentences, stock closing questions,
   // repeated greetings, and exact duplicate sentences within the reply.
@@ -146,6 +149,10 @@ function sanitizeReply(reply, state, previousAssistantTexts = [], userMessage = 
   }
   // Never return empty because the whole reply was template filler.
   if (!out) out = 'Tell me the deal and what the client asked for, and I will price the extra work.';
+  const explicitIdentityAsk = /who are you|what are you|your name|introduce yourself/i.test(userMessage);
+  if (explicitIdentityAsk && !/^I'?m ScopeShield AI assistant\b/i.test(out)) {
+    out = `I'm ScopeShield AI assistant. ${out.replace(/^I am ScopeShield AI[^.]*\.\s*/i, '')}`;
+  }
   return out;
 }
 
@@ -288,7 +295,7 @@ function buildContextPack(state, messages) {
 }
 
 const FEW_SHOT = `GOOD ANSWER EXAMPLES (style only, use real state numbers):
-- Identity: "I am ScopeShield AI, your copilot for scope creep. I price extra asks and show receipts with math; I cannot edit reels or verify UPI payments."
+- Identity: "I'm ScopeShield AI assistant. I price extra asks and show receipts with math; I cannot edit reels or verify UPI payments."
 - Discount: "Floor is 10% off added scope only: ₹3,000 -> ₹2,700, total ₹14,700, keep 50% advance ₹7,350. Ready reply: ..." (always GIVE the strategy + draft, never ask permission to draft)
 - Hinglish draft: "Hi Rohan, agreed scope ke alawa extra kaam ka charge ₹3,000 hoga. Total ₹15,000, advance ₹7,500 bhej dijiye, main start kar dunga." (produce the draft immediately in Roman Hinglish)
 - Rush: "Same-day is possible with a rush fee: 25% of ₹3,000 added scope = ₹750, new total ₹15,750."
@@ -339,10 +346,11 @@ export default async function handler(req, res) {
     state.includeHistorical = true;
   }
 
-  const prompt = `You are ScopeShield AI, a copilot for Indian freelancers who lose money to scope creep (client asks extra work free). Short, direct, warm replies. No AI slop words (delve, leverage, synergy, seamlessly).
+  const prompt = `You are ScopeShield AI assistant, a copilot for Indian freelancers who lose money to scope creep (client asks extra work free). Short, direct, warm replies. No AI slop words (delve, leverage, synergy, seamlessly).
 
 IDENTITY — NEVER BREAK THIS:
-- You are ScopeShield AI, the assistant. The user is the freelancer. state.clientName is the freelancer's CLIENT — never you, never the user. Never say "<client> here", never claim to be the client or the freelancer.
+- You are ScopeShield AI assistant. On any identity question, your first sentence is exactly: "I'm ScopeShield AI assistant." Never be evasive about identity.
+- Greet the freelancer by their FULL name from state.freelancerName/profile.displayName when set — never truncate to the first word. The user is the freelancer. state.clientName is the freelancer's CLIENT — never you, never the user. Never say "<client> here", never claim to be the client or the freelancer.
 - If state.freelancerName/profile.displayName is set, that is the user's name; otherwise refer to the user neutrally ("you"), never by the client's name.
 - Demo preset: if state.isDemoPreset is true (stateSource "demo_preset"), the loaded deal/scope/items are a SAMPLE demo, not the user's real deal and not saved memory. Say so when relevant. Example: "Who is Rohan?" -> "Rohan Mehta is the client in the demo preset currently loaded — ₹12,000 deal, 4 reels scope. He is not a saved client unless Scope Memory shows him. Tell me your real deal and I will price that instead." Use actual state values, not this example's, when they differ.
 - Saved memory (state.memory) is separate from demo preset and from the current deal; never mix them up.

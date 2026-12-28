@@ -1,5 +1,63 @@
 import { applyCors, isRateLimited, callModel, parseModelJson } from './_provider.js';
-import { sanitizePriceBook, matchPriceBookEntry, priceBookPromptLines } from './_priceBook.js';
+import { sanitizePriceBook, matchPriceBookEntry, matchPriceBookEntryWithQuantity, priceBookPromptLines } from './_priceBook.js';
+import {
+  applyAgreedScopeCoverage, applyRushAndDiscount, parseDeliverableQuantity,
+  detectDeliverableKind, MAX_DEAL_AMOUNT, MAX_HOURLY_RATE, MAX_ITEM_HOURS, MAX_AUDIT_ITEMS,
+} from '../src/utils/pricing.js';
+
+// --- Input sanitization: clamp, never sign-strip. Negatives become 0,
+// absurd values hit hard caps, so prompt + math only ever see sane money.
+export function sanitizeAuditMoney(body = {}) {
+  const clamp = (v, max, fallback) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(0, n));
+  };
+  return {
+    originalDeal: Math.round(clamp(body.originalDeal, MAX_DEAL_AMOUNT, 0)),
+    hourlyRate: Math.round(clamp(body.hourlyRate, MAX_HOURLY_RATE, 0)),
+    currency: body.currency === 'USD' ? 'USD' : 'INR',
+    clientName: String(body.clientName || 'Client').slice(0, 80),
+    projectTitle: String(body.projectTitle || 'Freelance Project').slice(0, 120),
+  };
+}
+
+// --- Honest reply score: rubric over observable checks, not a model
+// anchor. Missing amounts/approval/politeness drags the score down;
+// a model score can only lower it further, never inflate past rubric.
+const SLOP_RE = /\b(delve|leverage|synergy|seamlessly|kindly be advised|rest assured|holistic|game-changer)\b/i;
+export function computeReplyScore(text, { hasCovered = false, checks = null } = {}) {
+  const t = String(text || '');
+  const all = {
+    amounts: { pts: 2.5, pass: /\{\{(EXTRA|GRAND)_TOTAL\}\}|[₹$]\s?[\d,]+/.test(t), miss: 'no amount/total' },
+    approval: { pts: 2, pass: /\b(approve|approved|approval|confirm|confirmation|reply|let me know|shall i|go ahead)\b/i.test(t), miss: 'no approval ask' },
+    polite: { pts: 1.5, pass: /\b(thanks|thank you|please|happy to|glad|sure|hi|hey|hello)\b/i.test(t), miss: 'not polite/warm' },
+    covered: { pts: 1.5, pass: t.trim().length > 0 && (!hasCovered || /\b(covered|included|no charge|free|in scope|revision)\b/i.test(t)), miss: 'covered work not acknowledged' },
+    advance: { pts: 1, pass: /\b(advance|upfront|deposit)\b/i.test(t), miss: 'advance not mentioned' },
+    noSlop: { pts: 1, pass: t.trim().length > 0 && !SLOP_RE.test(t), miss: 'AI slop wording' },
+    length: { pts: 0.5, pass: t.trim().length >= 40 && t.trim().length <= 1200, miss: 'too short/long' },
+  };
+  const keys = checks || Object.keys(all);
+  const max = keys.reduce((sum, k) => sum + (all[k]?.pts || 0), 0) || 1;
+  const earned = keys.reduce((sum, k) => sum + (all[k]?.pass ? all[k].pts : 0), 0);
+  const missing = keys.filter((k) => all[k] && !all[k].pass).map((k) => all[k].miss);
+  return { score: Math.round((earned / max) * 100) / 10, missing };
+}
+
+export function honestReplyAudit(replyText, modelAudit, opts = {}) {
+  const rubric = computeReplyScore(replyText, opts);
+  const modelScore = Number(modelAudit?.score);
+  // Rubric is the ceiling (+0 headroom): model enthusiasm cannot push
+  // a reply missing its total/approval ask into the 9s.
+  const score = Number.isFinite(modelScore)
+    ? Math.round(Math.min(Math.max(0, modelScore), rubric.score) * 10) / 10
+    : rubric.score;
+  const verdict = score >= 8 ? 'Clear & firm' : score >= 6 ? 'Usable, can tighten' : score >= 4 ? 'Weak — fix before sending' : 'Do not send yet';
+  const note = rubric.missing.length
+    ? `Checks missing: ${rubric.missing.join(', ')}.`
+    : 'Amounts, approval ask and boundaries all present.';
+  return { score, verdict, note, rubric_missing: rubric.missing };
+}
 
 
 // Unit-deal pricing: "20000 for 5 posts" + "2 extra posts" must price
@@ -12,7 +70,11 @@ function unitDealPricing(scopeText, chatText, deal) {
     const askMatch = String(chatText).match(new RegExp(`(\\d+)\\s+(?:extra\\s+|more\\s+|additional\\s+)?${unit}\\b`, 'i'));
     if (scopeMatch && askMatch) {
       const scopeCount = Number(scopeMatch[1]);
-      const extraCount = Number(askMatch[1]);
+      const askCount = Number(askMatch[1]);
+      const explicitExtra = /\b(extra|additional|more)\b/i.test(chatText);
+      // "make 2 posts" when 5 agreed is covered, not a unit-deal charge;
+      // "make 7 posts" prices only the 2 beyond agreement.
+      const extraCount = explicitExtra ? askCount : Math.max(0, askCount - scopeCount);
       if (scopeCount > 0 && extraCount > 0) {
         const unitPrice = Math.round(dealAmt / scopeCount);
         return { unit, scopeCount, extraCount, unitPrice, total: unitPrice * extraCount,
@@ -112,16 +174,9 @@ Return ONLY valid JSON:
         fixed_reply: String(parsed.fixed_reply).trim(),
         passes: Math.max(1, Number(parsed.passes) || 2),
         issues_fixed: Array.isArray(parsed.issues_fixed) ? parsed.issues_fixed.slice(0, 3) : [],
-        reply_audit: {
-          score: Number.isFinite(Number(parsed?.reply_audit?.score))
-            ? Math.min(10, Math.max(0, Number(parsed.reply_audit.score)))
-            : 0,
-          verdict: String(parsed?.reply_audit?.verdict || 'Examiner Loop Passed'),
-          note: String(
-            parsed?.reply_audit?.note ||
-              'Removed robotic phrasing, tightened structure, and locked in the exact updated total.'
-          ),
-        },
+        reply_audit: honestReplyAudit(String(parsed.fixed_reply).trim(), parsed?.reply_audit, {
+          checks: ['amounts', 'approval', 'noSlop', 'length'],
+        }),
       });
     } catch (err) {
       console.error('Auto-fix failed:', err.message);
@@ -137,24 +192,27 @@ Return ONLY valid JSON:
 
   // Mode 1: Main Multimodal Scope Audit (Text + Screenshot + Voice Note)
   try {
+    const body = req.body || {};
     const {
-      projectTitle = 'Freelance Project',
-      originalScope = '',
-      clientChat = '',
       screenshotBase64 = '',
       screenshotMimeType = 'image/jpeg',
       audioBase64 = '',
       audioMimeType = 'audio/webm',
-      hourlyRate = 1000,
-      currency = 'INR',
-      originalDeal = 12000,
-      clientName = 'Client',
       priceBook: rawPriceBook = [],
-    } = req.body || {};
+    } = body;
+    const { projectTitle, clientName, currency, hourlyRate, originalDeal } =
+      sanitizeAuditMoney({
+        ...body,
+        hourlyRate: body.hourlyRate ?? 1000,
+        originalDeal: body.originalDeal ?? 12000,
+      });
     const priceBook = sanitizePriceBook(rawPriceBook);
 
-    const scopeText = typeof originalScope === 'string' ? originalScope : '';
-    const chatText = typeof clientChat === 'string' ? clientChat : '';
+    // Agreed scope field: originalScope is canonical; accept aliases so
+    // coverage enforcement works whatever the caller named it.
+    const rawScope = body.originalScope ?? body.agreedScope ?? body.agreed_scope ?? body.original_scope ?? '';
+    const scopeText = typeof rawScope === 'string' ? rawScope : '';
+    const chatText = typeof body.clientChat === 'string' ? body.clientChat : '';
     if (scopeText.length > 4000 || chatText.length > 8000) {
       return res.status(400).json({
         error: 'Scope or chat text is too long for one audit. Trim it and retry.',
@@ -209,10 +267,8 @@ RULES:
    - Present the out-of-scope extras with {{EXTRA_TOTAL}} and {{GRAND_TOTAL}} placeholders cleanly without sounding defensive.
    - Briefly mention any "needs_clarification" item if present.
    - Avoid AI slop words ("delve", "leverage", "synergy", "kindly be advised", "seamlessly").
-6. Run an internal Examiner self-check on the replies and return "reply_audit" with:
-   - "score": number from 8.5 to 9.5
-   - "verdict": short 3-5 word badge (e.g. "Polite, Firm & Zero Slop")
-   - "note": 1 crisp sentence explaining why the reply protects the relationship while holding pricing boundaries.
+6. Agreed quantities are covered: if the scope promises e.g. 2 reels and the client asks for 2 reels, that is "in_scope" at ₹0; asks for 3 means only 1 is extra. Wording like "extra/additional/more/another" always means beyond the agreed quantity.
+7. Run an internal Examiner self-check on the replies and return "reply_audit" with an honest "score" from 0 to 10 based on: amounts present, approval ask, politeness, covered work acknowledged, advance mentioned, no AI slop. Low scores are allowed and expected when checks are missing — never inflate.
 
 Return ONLY valid JSON matching this exact schema:
 {
@@ -237,9 +293,9 @@ Return ONLY valid JSON matching this exact schema:
     "agency": "Structured studio/agency change-order message"
   },
   "reply_audit": {
-    "score": 9.3,
-    "verdict": "Polite, Firm & Zero Slop",
-    "note": "Acknowledges free fixes first and quotes extras calmly without over-apologizing."
+    "score": 7.0,
+    "verdict": "Short honest badge",
+    "note": "1 sentence on what the reply does well or misses."
   }
 }`;
 
@@ -286,17 +342,35 @@ Return ONLY valid JSON matching this exact schema:
     const scopeHasBilingualCaptions = /caption/i.test(scopeText) && /hindi/i.test(scopeText) && /english/i.test(scopeText);
     const seenIds = new Set();
     const normalizedItems = parsed.items
+      .slice(0, MAX_AUDIT_ITEMS)
       .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
       .map((item, idx) => {
       let category = ['in_scope', 'out_of_scope', 'needs_clarification'].includes(item.category)
         ? item.category
         : 'needs_clarification';
-      const itemUnitMatch = Boolean(unitDeal) && !unitApplied &&
-        new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''}`);
-      if (itemUnitMatch) unitApplied = true;
-      const bookEntry = itemUnitMatch ? null : matchPriceBookEntry(item.title, priceBook);
+      // Single money truth: a price-book match ALWAYS beats deal-unit
+      // pricing (chat and workspace must quote the same number).
+      // Client quote is ground truth for deliverable kind: "2 extra posts"
+      // priced at deal unit rate even if model title says reels and a reel
+      // price-book entry exists. Book beats unit only for same deliverable.
+      const rawBookMatch = matchPriceBookEntryWithQuantity(item.title, priceBook) ||
+        matchPriceBookEntryWithQuantity(item.client_quote, priceBook);
+      const bookKind = detectDeliverableKind(rawBookMatch?.entry?.label || '');
+      const unitKind = unitDeal ? detectDeliverableKind(unitDeal.unit) : null;
+      const quoteUnitMatch = Boolean(unitDeal) && !unitApplied &&
+        new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(String(item.client_quote || '')) &&
+        (!rawBookMatch || (bookKind && unitKind && bookKind !== unitKind));
+      const bookMatch = quoteUnitMatch ? null : rawBookMatch;
+      const bookEntry = bookMatch?.entry || null;
       const bookFlat = bookEntry && bookEntry.kind === 'flat' ? bookEntry : null;
       const bookCovered = bookEntry && bookEntry.kind === 'covered' ? bookEntry : null;
+      const itemUnitMatch = quoteUnitMatch || (Boolean(unitDeal) && !unitApplied && !bookFlat && !bookCovered &&
+        new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''}`));
+      if (itemUnitMatch) unitApplied = true;
+      const bookQty = bookFlat
+        ? Math.max(bookMatch.quantity || 1,
+            parseDeliverableQuantity(item.client_quote, detectDeliverableKind(item.title)) || 1)
+        : 1;
       if (bookCovered) category = 'in_scope';
       // Spelling/typo fix inside an agreed revision round is covered,
       // even if the model priced it (Hinglish chip receipt expectation).
@@ -318,7 +392,9 @@ Return ONLY valid JSON matching this exact schema:
       // added scope ₹0).
       if (bookFlat && category !== 'in_scope') category = 'out_of_scope';
       if (itemUnitMatch) category = 'out_of_scope';
-      let hours = category === 'in_scope' ? 0 : Math.max(0, Number(item.estimated_hours) || 0);
+      let hours = category === 'in_scope'
+        ? 0
+        : Math.min(MAX_ITEM_HOURS, Math.max(0, Number(item.estimated_hours) || 0));
       if (isBilingualCaptions && hours <= 0) hours = 1;
       // One price truth: price-book flat rate when the deliverable matches
       // the freelancer's book; otherwise ALWAYS hours × rate. Model prices
@@ -329,10 +405,10 @@ Return ONLY valid JSON matching this exact schema:
           : itemUnitMatch
             ? unitDeal.total
             : isBilingualCaptions
-              ? Math.round(hours * (Number(hourlyRate) || 0))
+              ? Math.round(hours * hourlyRate)
               : bookFlat
-                ? bookFlat.price
-                : Math.round(hours * (Number(hourlyRate) || 0));
+                ? bookFlat.price * bookQty
+                : Math.round(hours * hourlyRate);
       const valuePrice =
         category === 'in_scope'
           ? 0
@@ -359,7 +435,15 @@ Return ONLY valid JSON matching this exact schema:
         included: category === 'out_of_scope',
         flat_fee: Boolean(bookFlat || itemUnitMatch),
         price_basis: itemUnitMatch ? 'deal_unit' : bookFlat || bookCovered ? 'price_book' : 'hours',
-        price_book_label: itemUnitMatch ? unitDeal.label : bookFlat?.label || bookCovered?.label || '',
+        price_book_label: itemUnitMatch
+          ? unitDeal.label
+          : bookFlat && bookQty > 1
+            ? `${bookFlat.label}: ${bookQty} × ${symbol}${bookFlat.price.toLocaleString('en-IN')}`
+            : bookFlat?.label || bookCovered?.label || '',
+        quantity: bookFlat ? bookQty : itemUnitMatch ? unitDeal.extraCount : 1,
+        ...(bookFlat ? { price_book_unit_price: bookFlat.price, unit_price: bookFlat.price } : {}),
+        ...(itemUnitMatch ? { unit_price: unitDeal.unitPrice } : {}),
+        rateSnapshot: hourlyRate,
       };
     });
 
@@ -384,7 +468,9 @@ Return ONLY valid JSON matching this exact schema:
           !unitRe.test(`${i.title || ''} ${i.client_quote || ''}`)
       );
     }
-    if (unitDeal && !finalItems.some((i) => i.price_basis === 'deal_unit')) {
+    if (unitDeal && !finalItems.some((i) => i.price_basis === 'deal_unit') &&
+        !finalItems.some((i) => i.category === 'out_of_scope' &&
+          new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${i.title || ''} ${i.client_quote || ''}`))) {
       finalItems = dedupeItems([...finalItems, {
         id: 'item-unit', category: 'out_of_scope',
         title: `${unitDeal.extraCount} extra ${unitDeal.unit}`,
@@ -397,7 +483,7 @@ Return ONLY valid JSON matching this exact schema:
     }
     if (bilingualCaptionsAsk && !scopeHasBilingualCaptions &&
         !finalItems.some((i) => /caption/i.test(i.title))) {
-      const capPrice = Math.round(Number(hourlyRate) || 1000);
+      const capPrice = hourlyRate > 0 ? hourlyRate : 1000;
       finalItems = dedupeItems([...finalItems, {
         id: 'item-captions', category: 'out_of_scope',
         title: 'Hindi + English captions', client_quote: '',
@@ -405,8 +491,16 @@ Return ONLY valid JSON matching this exact schema:
         estimated_hours: 1, suggested_price: capPrice, value_price: capPrice,
         value_rationale: 'Estimate: 1 hr at freelancer rate',
         included: true, flat_fee: false, price_basis: 'estimate', price_book_label: '',
+        coverage_exempt: true, rateSnapshot: hourlyRate,
       }]);
     }
+
+    // Deterministic money enforcement, whatever the model returned:
+    // agreed quantities are covered/free, then rush/discount become
+    // explicit labelled lines on the remaining added scope.
+    finalItems = applyAgreedScopeCoverage(finalItems, scopeText);
+    finalItems = applyRushAndDiscount(finalItems, chatText, priceBook)
+      .slice(0, MAX_AUDIT_ITEMS + 2);
 
     const mediaUsed = provider === 'gemini' && mediaParts.length > 0;
     const sourceMode = mediaUsed && audioBase64
@@ -414,32 +508,35 @@ Return ONLY valid JSON matching this exact schema:
       : mediaUsed && screenshotBase64
       ? 'live_vision'
       : 'live';
+    const modelTranscript = typeof parsed.transcript === 'string' ? parsed.transcript.trim() : '';
+    const transcriptSource = mediaUsed
+      ? 'media_transcript'
+      : modelTranscript && modelTranscript !== chatText.trim()
+        ? 'model_transcript'
+        : 'client_text_fallback';
     const warning =
       mediaParts.length > 0 && !mediaUsed
         ? 'Screenshot/voice attachment was not read (needs GEMINI_API_KEY); audit used the pasted text only.'
-        : '';
+        : transcriptSource === 'client_text_fallback' && mediaParts.length > 0
+          ? 'No transcript was returned for the attachment; showing the pasted text instead.'
+          : '';
+    const replies = {
+      friendly: String(parsed?.replies?.friendly || '').slice(0, 4000),
+      firm: String(parsed?.replies?.firm || '').slice(0, 4000),
+      agency: String(parsed?.replies?.agency || '').slice(0, 4000),
+    };
 
     return res.status(200).json({
-      source: sourceMode,
+      source: sourceMode, // 'live' = text audit; media claims only via live_audio/live_vision + transcript_source
       provider,
       warning,
-      transcript: String(parsed.transcript || chatText || ''),
+      transcript: modelTranscript || chatText || '',
+      transcript_source: transcriptSource,
       items: finalItems,
-      replies: {
-        friendly: parsed?.replies?.friendly || '',
-        firm: parsed?.replies?.firm || '',
-        agency: parsed?.replies?.agency || '',
-      },
-      reply_audit: {
-        score: Number.isFinite(Number(parsed?.reply_audit?.score))
-          ? Math.min(10, Math.max(0, Number(parsed.reply_audit.score)))
-          : 0,
-        verdict: String(parsed?.reply_audit?.verdict || 'Polite, Firm & Zero Slop'),
-        note: String(
-          parsed?.reply_audit?.note ||
-            'Acknowledges covered revisions first and presents billable additions clearly.'
-        ),
-      },
+      replies,
+      reply_audit: honestReplyAudit(replies.friendly || replies.firm || replies.agency, parsed?.reply_audit, {
+        hasCovered: finalItems.some((i) => i.category === 'in_scope'),
+      }),
     });
   } catch (err) {
     console.error('Audit failed:', err.message);

@@ -163,29 +163,98 @@ const STOP = new Set(['extra', 'additional', 'one', 'more', 'the', 'a', 'an', 'f
 function tokens(text) {
   return String(text || '')
     .toLowerCase()
+    .replace(/voice[-\s]+over/g, 'voiceover')
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((t) => t && !STOP.has(t));
 }
 
-// Fuzzy deliverable match: every meaningful token of the book label must
-// appear in the item title (with a small synonym map for common asks).
+// Fuzzy deliverable match with head-noun priority: "Reel thumbnail" is a
+// thumbnail, "Caption for extra reel" is a caption, "Video cover" is a
+// thumbnail — never an extra reel. "Video" alone is not a reel synonym.
 const SYNONYMS = {
-  reel: ['reel', 'reels', 'short', 'shorts', 'video'],
-  thumbnail: ['thumbnail', 'thumb', 'cover'],
-  caption: ['caption', 'spelling', 'subtitle', 'subtitles', 'typo'],
+  reel: ['reel', 'reels', 'short', 'shorts'],
+  thumbnail: ['thumbnail', 'thumbnails', 'thumb', 'cover', 'covers'],
+  caption: ['caption', 'captions', 'spelling', 'subtitle', 'subtitles', 'typo'],
+  poster: ['poster', 'posters'],
+  voiceover: ['voiceover', 'voiceovers'],
+  post: ['post', 'posts'],
   fix: ['fix', 'correction', 'correct', 'spelling', 'typo'],
   rush: ['rush', 'urgent', 'same', 'today', 'tomorrow'],
 };
+const KIND_OF_WORD = {};
+for (const [kind, words] of Object.entries(SYNONYMS)) {
+  if (['reel', 'thumbnail', 'caption', 'poster', 'voiceover', 'post'].includes(kind)) {
+    for (const w of words) KIND_OF_WORD[w] = kind;
+  }
+}
+
+function detectKind(text) {
+  const words = String(text || '').toLowerCase()
+    .replace(/voice[-\s]+over/g, 'voiceover')
+    .replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const hits = [];
+  words.forEach((w, i) => { if (KIND_OF_WORD[w]) hits.push({ kind: KIND_OF_WORD[w], i }); });
+  if (!hits.length) return null;
+  const forIdx = words.indexOf('for');
+  if (forIdx > 0) {
+    const beforeFor = hits.filter((h) => h.i < forIdx);
+    if (beforeFor.length) return beforeFor[beforeFor.length - 1].kind;
+  }
+  if (words.some((w) => w === 'spelling' || w === 'typo')) return 'caption';
+  return hits[hits.length - 1].kind;
+}
+
+const NUMBER_WORDS = {
+  one: 1, ek: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+  eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20,
+};
+
+// Quantity stated before the deliverable noun ("2 extra reels" -> 2).
+export function parsePriceBookQuantity(title, kind = null) {
+  const words = String(title || '').toLowerCase()
+    .replace(/voice[-\s]+over/g, 'voiceover')
+    .replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  for (let i = 0; i < words.length; i += 1) {
+    const qty = /^\d+$/.test(words[i]) ? Number(words[i]) : NUMBER_WORDS[words[i]];
+    if (!qty || qty <= 0 || qty > 1000) continue;
+    for (let j = i + 1; j <= Math.min(i + 3, words.length - 1); j += 1) {
+      const k = KIND_OF_WORD[words[j]];
+      if (k && (!kind || k === kind)) return qty;
+      if (k && kind && k !== kind) break;
+    }
+  }
+  return 1;
+}
+
+export function matchPriceBookEntryWithQuantity(title, book) {
+  const entry = matchPriceBookEntry(title, book);
+  if (!entry) return null;
+  const quantity = entry.kind === 'flat'
+    ? parsePriceBookQuantity(title, detectKind(entry.label))
+    : 1;
+  const unitPrice = entry.kind === 'flat' ? entry.price : 0;
+  return {
+    entry,
+    quantity,
+    unitPrice,
+    totalPrice: unitPrice * quantity,
+    label: quantity > 1 ? `${entry.label}: ${quantity} × ₹${unitPrice.toLocaleString('en-IN')}` : entry.label,
+  };
+}
 
 export function matchPriceBookEntry(title, book) {
   const titleTokens = new Set(tokens(title));
   if (!titleTokens.size) return null;
+  const titleKind = detectKind(title);
   let best = null;
   let bestScore = -1;
   for (const entry of validatePriceBook(book)) {
     const labelTokens = tokens(entry.label);
     if (!labelTokens.length) continue;
+    const entryKind = detectKind(entry.label);
+    // Head noun decides: a thumbnail ask never matches the reel entry.
+    if (titleKind && entryKind && titleKind !== entryKind) continue;
     const hit = labelTokens.every((t) => (SYNONYMS[t] || [t]).some((o) => titleTokens.has(o)));
     // Most specific entry wins: "Caption fix" (2 tokens) beats "Extra reel"
     // (1 token) for "Fix spelling in reel 1".
@@ -194,5 +263,13 @@ export function matchPriceBookEntry(title, book) {
       bestScore = labelTokens.length;
     }
   }
-  return best;
+  if (!best) return null;
+  // Carry the stated quantity so flat fees multiply ("2 extra reels"
+  // is 2 × the book price, never charged once). validatePriceBook
+  // strips these extra fields if a matched entry is ever re-saved.
+  const quantity = best.kind === 'flat'
+    ? parsePriceBookQuantity(title, detectKind(best.label))
+    : 1;
+  return { ...best, quantity, totalPrice: best.kind === 'flat' ? best.price * quantity : 0 };
 }
+

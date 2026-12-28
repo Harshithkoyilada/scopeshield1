@@ -1,5 +1,6 @@
 import { formatCurrency } from '../data/presets.js';
-import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './pricing.js';
+import { computeTotals, addedScopeEquation } from './pricing.js';
+import { lineAmount, isDiscountItem, receiptLineLabel, signedTotals } from './intake.js';
 import { advanceFor, advanceLabel, ADVANCE_PCT } from './advance.js';
 import { buildUpiQrDataUrl, isValidUpiIdForQr } from './shareQuote.js';
 
@@ -7,25 +8,60 @@ import { buildUpiQrDataUrl, isValidUpiIdForQr } from './shareQuote.js';
 // Nothing is ever auto-sent — download is a file, WhatsApp opens the user's
 // own compose/share sheet for them to confirm.
 
+export function generateQuoteNo(now = Date.now()) {
+  return `SS-${now.toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+}
+
+function fmtDate(d) {
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 export function receiptModel(data = {}) {
-  const deal = Math.max(0, Number(data.deal) || 0);
-  const items = Array.isArray(data.items) ? data.items : [];
-  const taxRate = Math.max(0, Number(data.taxRate) || 0);
-  const totals = computeTotals({ deal, items, taxRate });
-  const advancePct = data.advancePct === undefined ? ADVANCE_PCT : Number(data.advancePct) || 0;
+  const deal = Math.min(100000000, Math.max(0, Math.round(Number(data.deal) || 0)));
+  const items = Array.isArray(data.items) ? data.items.slice(0, 30) : [];
+  const taxRate = Math.min(28, Math.max(0, Number(data.taxRate) || 0));
+  const totals = signedTotals({ deal, items, taxRate }, computeTotals);
+  const advancePct = data.advancePct === undefined
+    ? ADVANCE_PCT
+    : Math.min(100, Math.max(0, Number(data.advancePct) || 0));
+  const advanceAmount = advanceFor(totals.grand, advancePct);
+  const providedQuote = String(data.quoteNo || '').trim().slice(0, 40);
+  const due = data.dueDate ? new Date(data.dueDate) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const dueDate = Number.isFinite(due.getTime()) ? fmtDate(due) : '';
+  const rate = Math.max(0, Number(data.rate) || 0);
+  const currency = data.currency || 'INR';
+  // One line classification shared by text, image and PDF (PDF = canvas).
+  const lines = items.map((item) => {
+    const price = lineAmount(item);
+    const covered = item.category === 'in_scope' || item.price_basis === 'covered';
+    const excluded = item.included === false && !covered;
+    const discount = isDiscountItem(item);
+    return {
+      item, price, covered, excluded, discount,
+      title: String(item.title || 'Extra work'),
+      label: receiptLineLabel(item, rate),
+      amountText: covered ? 'Free' : excluded ? 'Not included'
+        : discount ? `-${formatCurrency(Math.abs(price), currency)}`
+        : `+${formatCurrency(price, currency)}`,
+    };
+  });
   return {
     clientName: String(data.clientName || 'Client'),
     freelancerName: String(data.freelancerName || 'Freelancer'),
-    quoteNo: String(data.quoteNo || 'SS-104'),
+    quoteNo: providedQuote || generateQuoteNo(),
     date: String(data.date || ''),
     deal,
     items,
-    rate: Math.max(0, Number(data.rate) || 0),
+    lines,
+    rate,
     taxRate,
     upiId: isValidUpiIdForQr(data.upiId) ? String(data.upiId).trim() : '',
-    currency: data.currency || 'INR',
+    currency,
     advancePct,
-    advanceAmount: advanceFor(totals.grand, advancePct),
+    advanceAmount,
+    balanceAfterAdvance: Math.max(0, totals.grand - advanceAmount),
+    dueDate,
+    paymentTerms: `Advance ${advancePct}% to start; balance due by ${dueDate} (7 days). GST, if shown, is on added scope only. Payment is confirmed manually.`,
     ...totals,
   };
 }
@@ -38,22 +74,18 @@ export function receiptTextSummary(data = {}, approvalUrl = '') {
     `Client: ${m.clientName}${m.date ? ` · ${m.date}` : ''}`,
     `Original deal: ${formatCurrency(m.deal, cur)}`,
   ];
-  for (const item of m.items) {
-    const price = itemPrice(item);
-    const free = item.category === 'in_scope' || price === 0;
-    const excluded = item.included === false && item.category !== 'in_scope';
-    lines.push(
-      `${free ? 'Free' : excluded ? 'Not included' : '+'} ${item.title} — ${priceMathLabel(item, m.rate, cur)}${
-        free || excluded ? '' : ` (+${formatCurrency(price, cur)})`
-      }`
-    );
+  for (const line of m.lines) {
+    lines.push(`${line.covered ? 'Free' : line.excluded ? 'Not included' : line.discount ? '-' : '+'} ${line.title} — ${line.label}${line.covered || line.excluded ? '' : ` (${line.amountText})`}`);
   }
-  lines.push(`Added scope: ${addedScopeEquation(m.extras, cur)}`);
-  if (m.taxAmt > 0) lines.push(`${taxLabel(m.taxRate, m.extraTotal, m.taxAmt, cur)}`);
+  lines.push(`Added scope: ${addedScopeEquation(m.extras, cur)}${m.discountTotal ? `, discount ${formatCurrency(m.discountTotal, cur)} = ${formatCurrency(m.extraTotal, cur)}` : ''}`);
+  if (m.taxAmt > 0) lines.push(`GST ${m.taxRate}% on added scope only ${formatCurrency(m.extraTotal, cur)} = ${formatCurrency(m.taxAmt, cur)}`);
   lines.push(`Updated total: ${formatCurrency(m.grand, cur)}`);
   lines.push(
     `Advance to start (${advanceLabel(m.grand, m.advancePct, cur)}): ${formatCurrency(m.advanceAmount, cur)}`
   );
+  lines.push(`Balance after advance: ${formatCurrency(m.balanceAfterAdvance, cur)}`);
+  lines.push(`Due date: ${m.dueDate} (7 days)`);
+  lines.push(`Payment terms: ${m.paymentTerms}`);
   if (m.upiId) lines.push(`UPI: ${m.upiId}`);
   if (approvalUrl) lines.push(`Approve here: ${approvalUrl}`);
   lines.push('Approved scope only — extra work is priced before it starts.');
@@ -98,14 +130,16 @@ export async function renderReceiptCanvas(data = {}) {
   // Measure first with a scratch canvas.
   const scratch = document.createElement('canvas').getContext('2d');
   const rows = [];
-  for (const item of m.items) {
-    const price = itemPrice(item);
-    const free = item.category === 'in_scope' || price === 0;
-    const excluded = item.included === false && item.category !== 'in_scope';
+  for (const line of m.lines) {
     scratch.font = '600 24px system-ui, sans-serif';
-    const titleLines = wrapText(scratch, `${excluded ? '' : '+ '}${item.title}`, W - PAD * 2 - 170);
-    rows.push({ item, price, free, excluded, titleLines });
+    const prefix = line.covered || line.excluded ? '' : line.discount ? '- ' : '+ ';
+    const titleLines = wrapText(scratch, `${prefix}${line.title}`, W - PAD * 2 - 190);
+    scratch.font = '500 19px ui-monospace, monospace';
+    const labelLines = wrapText(scratch, line.label, W - PAD * 2);
+    rows.push({ ...line, titleLines, labelLines });
   }
+  scratch.font = '500 19px system-ui, sans-serif';
+  const termsLines = wrapText(scratch, `Payment terms: ${m.paymentTerms}`, W - PAD * 2);
   const qrDataUrl =
     cur === 'INR' && m.upiId
       ? buildUpiQrDataUrl(m.upiId, m.freelancerName, m.advanceAmount)
@@ -114,11 +148,14 @@ export async function renderReceiptCanvas(data = {}) {
 
   let height = 210; // header + client/date
   height += 46; // original deal
-  for (const r of rows) height += r.titleLines.length * 32 + 30;
+  for (const r of rows) height += r.titleLines.length * 32 + r.labelLines.length * 26 + 8;
   height += 44; // added scope
   if (m.taxAmt > 0) height += 40;
   height += 58; // total
   height += 48; // advance
+  height += 40; // balance after advance
+  height += 36; // due date
+  height += termsLines.length * 26 + 12; // payment terms
   if (qrImg) height += 190;
   else if (m.upiId) height += 40;
   height += 84; // footer
@@ -192,12 +229,8 @@ export async function renderReceiptCanvas(data = {}) {
       if (idx === 0) {
         ctx.textAlign = 'right';
         ctx.font = '700 23px ui-monospace, monospace';
-        ctx.fillStyle = r.free || r.excluded ? '#5C636E' : '#0F766E';
-        ctx.fillText(
-          r.free ? 'Free' : r.excluded ? 'Not included' : `+${formatCurrency(r.price, cur)}`,
-          W - PAD,
-          y
-        );
+        ctx.fillStyle = r.covered || r.excluded ? '#5C636E' : r.discount ? '#B45309' : '#0F766E';
+        ctx.fillText(r.amountText, W - PAD, y);
         ctx.textAlign = 'left';
         ctx.font = '600 24px system-ui, sans-serif';
         ctx.fillStyle = r.excluded ? '#5C636E' : '#111315';
@@ -206,12 +239,12 @@ export async function renderReceiptCanvas(data = {}) {
     });
     ctx.font = '500 19px ui-monospace, monospace';
     ctx.fillStyle = '#5C636E';
-    ctx.fillText(priceMathLabel(r.item, m.rate, cur), PAD, y);
-    y += 30;
+    for (const labelLine of r.labelLines) { ctx.fillText(labelLine, PAD, y); y += 26; }
+    y += 8;
   }
   dashed();
-  row('Added scope', addedScopeEquation(m.extras, cur), { color: '#0F766E', size: 21 });
-  if (m.taxAmt > 0) row(taxLabel(m.taxRate, m.extraTotal, m.taxAmt, cur), formatCurrency(m.taxAmt, cur), { size: 20 });
+  row('Added scope', `${addedScopeEquation(m.extras, cur)}${m.discountTotal ? ` ${formatCurrency(m.discountTotal, cur)} = ${formatCurrency(m.extraTotal, cur)}` : ''}`, { color: '#0F766E', size: 19 });
+  if (m.taxAmt > 0) row(`GST ${m.taxRate}% on added scope only`, formatCurrency(m.taxAmt, cur), { size: 20 });
   row('Updated total', formatCurrency(m.grand, cur), { bold: true, size: 28 });
   row(
     `Advance to start (${m.advancePct}%)`,
@@ -222,6 +255,12 @@ export async function renderReceiptCanvas(data = {}) {
   ctx.fillStyle = '#5C636E';
   ctx.fillText(advanceLabel(m.grand, m.advancePct, cur), PAD, y);
   y += 34;
+  row('Balance after advance', formatCurrency(m.balanceAfterAdvance, cur), { size: 22 });
+  row('Due date (7 days)', m.dueDate, { size: 20 });
+  ctx.font = '500 19px system-ui, sans-serif';
+  ctx.fillStyle = '#5C636E';
+  for (const termsLine of termsLines) { ctx.fillText(termsLine, PAD, y); y += 26; }
+  y += 12;
 
   if (qrImg) {
     const qrSize = 150;
@@ -322,6 +361,8 @@ export function receiptPdfFilename(data = {}) {
 // Real PDF file download (not the print dialog): receipt canvas -> JPEG ->
 // embedded in a minimal PDF. Print stays available as a secondary action.
 export async function downloadReceiptPdf(data = {}) {
+  const quoteNo = receiptModel(data).quoteNo;
+  data = { ...data, quoteNo };
   const canvas = await renderReceiptCanvas(data);
   const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
   const base64 = dataUrl.split(',')[1] || '';
@@ -333,6 +374,7 @@ export async function downloadReceiptPdf(data = {}) {
 }
 
 export async function downloadReceiptImage(data = {}) {
+  data = { ...data, quoteNo: receiptModel(data).quoteNo };
   const blob = await renderReceiptPngBlob(data);
   triggerDownload(blob, `scopeshield-receipt-${receiptModel(data).quoteNo}.png`);
   return 'Receipt image downloaded. Attach it in WhatsApp when you are ready.';
@@ -342,6 +384,7 @@ export async function downloadReceiptImage(data = {}) {
 // WhatsApp compose with the text summary. Either way the user confirms the
 // send inside WhatsApp/share sheet — nothing is auto-sent.
 export async function shareReceiptWhatsApp(data = {}, approvalUrl = '') {
+  data = { ...data, quoteNo: receiptModel(data).quoteNo };
   const text = receiptTextSummary(data, approvalUrl);
   try {
     const blob = await renderReceiptPngBlob(data);

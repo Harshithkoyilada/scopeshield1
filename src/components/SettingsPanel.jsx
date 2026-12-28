@@ -1,5 +1,54 @@
 import React, { useState } from 'react';
 import { DEFAULT_PRICE_BOOK, isValidUpiId, validatePriceBook, validateProfile } from '../utils/profile';
+import * as pricingModule from '../utils/pricing';
+
+// Money parsing: use pricing.parseMoneyInput when available, with a
+// local fallback. Negatives are rejected with a message, never stripped.
+function parseMoney(value, { label, max }) {
+  const raw = String(value ?? '').trim();
+  if (raw === '') return { ok: true, value: null };
+  if (/^-/.test(raw.replace(/^[\u20B9$\s]+/, ''))) {
+    return { ok: false, error: `${label} cannot be negative — enter 0 or more.` };
+  }
+  let parsed = null;
+  if (typeof pricingModule.parseMoneyInput === 'function') {
+    try {
+      const out = pricingModule.parseMoneyInput(raw);
+      if (typeof out === 'number') parsed = out;
+      else if (out && typeof out === 'object') {
+        if (out.ok === false) return { ok: false, error: out.error || `${label} is not a valid amount.` };
+        const candidate = Number(out.value ?? out.amount);
+        if (Number.isFinite(candidate)) parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed === null) {
+    const cleaned = raw.replace(/[\u20B9$\s,]/g, '');
+    if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) {
+      return { ok: false, error: `${label} must be a plain number like 1500 or 1500.50.` };
+    }
+    parsed = Number(cleaned);
+  }
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { ok: false, error: `${label} cannot be negative — enter 0 or more.` };
+  }
+  if (parsed > max) {
+    return { ok: false, error: `${label} looks too large (max ${max.toLocaleString('en-IN')}) — check for an extra zero.` };
+  }
+  return { ok: true, value: Math.round(parsed * 100) / 100 };
+}
+
+function parsePercent(value, { label, min, max }) {
+  const raw = String(value ?? '').trim();
+  if (raw === '') return { ok: false, error: `${label} is empty — enter a number from ${min} to ${max}.` };
+  if (/^-/.test(raw)) return { ok: false, error: `${label} cannot be negative — enter ${min} to ${max}.` };
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return { ok: false, error: `${label} must be a number from ${min} to ${max}.` };
+  if (n < min || n > max) return { ok: false, error: `${label} must be between ${min}% and ${max}% — you entered ${raw}%.` };
+  return { ok: true, value: n };
+}
 
 // Freelancer profile + price book editor. Saved on this device only.
 // Explicit values in chat/workspace override these defaults.
@@ -21,44 +70,65 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
     setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, [key]: value } : r)));
 
   const handleSave = () => {
+    if (!form.displayName.trim()) {
+      setError('Display name is empty — add your name; it appears on every receipt.');
+      return;
+    }
     if (form.upiId.trim() && !isValidUpiId(form.upiId)) {
       setError('UPI ID looks invalid — use the form yourname@okhdfcbank (no dots after @).');
       return;
     }
-    if (form.hourlyRate !== '' && !(Number(form.hourlyRate) > 0)) {
-      setError('Hourly rate must be more than 0, or leave it blank.');
-      return;
+    const hourly = parseMoney(form.hourlyRate, { label: 'Hourly rate', max: 100000 });
+    if (!hourly.ok) return setError(hourly.error);
+    if (hourly.value !== null && hourly.value <= 0) {
+      return setError('Hourly rate must be more than 0, or leave it blank.');
     }
-    if (form.perEditRate !== '' && !(Number(form.perEditRate) > 0)) {
-      setError('Per-edit rate must be more than 0, or leave it blank.');
-      return;
+    const perEdit = parseMoney(form.perEditRate, { label: 'Per-edit rate', max: 1000000 });
+    if (!perEdit.ok) return setError(perEdit.error);
+    if (perEdit.value !== null && perEdit.value <= 0) {
+      return setError('Per-edit rate must be more than 0, or leave it blank.');
     }
-    if (rows.some((r) => !String(r.label || '').trim())) {
-      setError('Every price-book row needs a deliverable name, or delete the row.');
-      return;
-    }
-    if (rows.some((r) => r.kind === 'flat' && !(Number(r.price) >= 0))) {
-      setError('Price-book flat rates must be 0 or more.');
-      return;
+    const gst = parsePercent(form.taxRate, { label: 'GST %', min: 0, max: 28 });
+    if (!gst.ok) return setError(gst.error);
+    const advance = parsePercent(form.advancePct, { label: 'Advance %', min: 0, max: 100 });
+    if (!advance.ok) return setError(advance.error);
+    const cleanRows = [];
+    for (const row of rows) {
+      const label = String(row.label || '').trim();
+      if (!label) {
+        return setError('A price-book row has no deliverable name — name it or delete the row.');
+      }
+      if (row.kind === 'percent') {
+        const pct = parsePercent(row.percent, { label: `Rush % for \u201c${label}\u201d`, min: 0, max: 200 });
+        if (!pct.ok) return setError(pct.error);
+        cleanRows.push({ ...row, label, percent: pct.value, price: 0 });
+      } else if (row.kind === 'covered') {
+        cleanRows.push({ ...row, label, price: 0, percent: 0 });
+      } else {
+        const price = parseMoney(row.price, { label: `Price for \u201c${label}\u201d`, max: 1000000 });
+        if (!price.ok) return setError(price.error);
+        cleanRows.push({ ...row, label, price: price.value ?? 0, percent: 0 });
+      }
     }
     setError('');
     onSave(
       validateProfile({
         displayName: form.displayName,
         role: form.role,
-        hourlyRate: form.hourlyRate === '' ? null : Number(form.hourlyRate),
-        perEditRate: form.perEditRate === '' ? null : Number(form.perEditRate),
+        hourlyRate: hourly.value,
+        perEditRate: perEdit.value,
         upiId: form.upiId,
-        taxRate: Number(form.taxRate) || 0,
-        advancePct: form.advancePct === '' ? 50 : Number(form.advancePct),
+        taxRate: gst.value,
+        advancePct: advance.value,
       }),
-      validatePriceBook(rows)
+      validatePriceBook(cleanRows)
     );
+    return undefined;
   };
 
   const inputCls =
     'w-full min-h-[44px] rounded-lg border border-[#E5E3DC] px-3 py-2 text-sm focus:outline-none focus:border-[#0F766E] focus-visible:ring-4 focus-visible:ring-emerald-600/20';
-  const labelCls = 'block text-[11px] font-bold uppercase tracking-wider text-[#5C636E] mb-1';
+  const labelCls = 'block text-[11px] font-bold uppercase tracking-wider text-[#3F4650] mb-1';
 
   return (
     <div
@@ -69,7 +139,7 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-white border border-[#E5E3DC] shadow-2xl p-5 sm:p-6 space-y-6"
+        className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto pb-[calc(1.25rem+env(safe-area-inset-bottom))] rounded-t-3xl sm:rounded-3xl bg-white border border-[#E5E3DC] shadow-2xl p-5 sm:p-6 space-y-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -119,9 +189,8 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
               <label htmlFor="profile-per-edit" className={labelCls}>Rate per edit (₹)</label>
               <input
                 id="profile-per-edit"
-                type="number"
-                min="0"
-                inputMode="numeric"
+                type="text"
+                inputMode="decimal"
                 value={form.perEditRate}
                 onChange={(e) => setField('perEditRate', e.target.value)}
                 placeholder="2000"
@@ -132,9 +201,8 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
               <label htmlFor="profile-rate" className={labelCls}>Default hourly rate (₹/hr)</label>
               <input
                 id="profile-rate"
-                type="number"
-                min="0"
-                inputMode="numeric"
+                type="text"
+                inputMode="decimal"
                 value={form.hourlyRate}
                 onChange={(e) => setField('hourlyRate', e.target.value)}
                 placeholder="1000"
@@ -154,26 +222,22 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label htmlFor="profile-tax" className={labelCls}>GST / tax %</label>
+                <label htmlFor="profile-tax" className={labelCls}>GST % (added scope only, 0–28)</label>
                 <input
                   id="profile-tax"
-                  type="number"
-                  min="0"
-                  max="100"
-                  inputMode="numeric"
+                  type="text"
+                  inputMode="decimal"
                   value={form.taxRate}
                   onChange={(e) => setField('taxRate', e.target.value)}
                   className={`${inputCls} font-mono`}
                 />
               </div>
               <div>
-                <label htmlFor="profile-advance" className={labelCls}>Advance %</label>
+                <label htmlFor="profile-advance" className={labelCls}>Advance % of updated total (0–100)</label>
                 <input
                   id="profile-advance"
-                  type="number"
-                  min="0"
-                  max="100"
-                  inputMode="numeric"
+                  type="text"
+                  inputMode="decimal"
                   value={form.advancePct}
                   onChange={(e) => setField('advancePct', e.target.value)}
                   className={`${inputCls} font-mono`}
@@ -224,13 +288,12 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
                   </label>
                   <input
                     id={`book-price-${idx}`}
-                    type="number"
-                    min="0"
-                    inputMode="numeric"
+                    type="text"
+                    inputMode="decimal"
                     disabled={row.kind === 'covered'}
                     value={row.kind === 'percent' ? row.percent : row.price}
                     onChange={(e) =>
-                      setRow(idx, row.kind === 'percent' ? 'percent' : 'price', Number(e.target.value) || 0)
+                      setRow(idx, row.kind === 'percent' ? 'percent' : 'price', e.target.value)
                     }
                     className={`${inputCls} font-mono disabled:opacity-40`}
                   />

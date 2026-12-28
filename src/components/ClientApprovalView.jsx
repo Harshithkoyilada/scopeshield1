@@ -1,14 +1,16 @@
 import React, { useState, useRef } from 'react';
 import { formatCurrency } from '../data/presets';
-import { buildUpiQrDataUrl, isValidUpiIdForQr } from '../utils/shareQuote';
+import { buildUpiQrDataUrl, isValidUpiIdForQr, validateQuotePayload } from '../utils/shareQuote';
 import { downloadReceiptPdf } from '../utils/receipt';
-import { computeTotals, priceMathLabel, addedScopeEquation, taxLabel } from '../utils/pricing';
+import { computeTotals, addedScopeEquation } from '../utils/pricing';
+import { receiptLineLabel, signedTotals, lineAmount, isDiscountItem } from '../utils/intake';
 import {
   advanceFor, advanceLabel, gateKey, gateStatusLabel,
   loadGateStore, saveGateStore, getGateEntry, setGateStatus,
 } from '../utils/advance';
 
-export default function ClientApprovalView({ quoteData, onExit, onToast }) {
+export default function ClientApprovalView({ quoteData: rawQuoteData, onToast }) {
+  const quoteData = validateQuotePayload(rawQuoteData) || {};
   const [signMode, setSignMode] = useState('type'); // 'type' | 'draw'
   const [typedSignature, setTypedSignature] = useState('');
   const [hasDrawn, setHasDrawn] = useState(false);
@@ -24,19 +26,20 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
   const extras = (Array.isArray(quoteData.extras) ? quoteData.extras : []).filter(
     (e) => e && typeof e === 'object'
   );
-  const originalDeal = Number(quoteData.originalDeal) || 0;
-  const taxRate = Number(quoteData.taxRate) || 0;
-  const { extras: includedExtras, excluded: excludedExtras, extraTotal, taxAmt, grand: grandTotal } = computeTotals({
-    deal: originalDeal,
-    items: extras,
-    taxRate,
-  });
-  const quoteNo = quoteData.quoteNo || 'SS-104';
-  const advancePct = quoteData.advancePct === undefined ? 50 : Number(quoteData.advancePct) || 0;
-  const advanceAmount =
-    quoteData.advanceAmount === undefined || quoteData.advanceAmount === null
-      ? advanceFor(grandTotal, advancePct)
-      : Math.max(0, Number(quoteData.advanceAmount) || 0);
+  const originalDeal = Math.min(100000000, Math.max(0, Math.round(Number(quoteData.originalDeal) || 0)));
+  const taxRate = Math.min(28, Math.max(0, Number(quoteData.taxRate) || 0));
+  const totals = signedTotals({ deal: originalDeal, items: extras, taxRate }, computeTotals);
+  const { extras: includedExtras, excluded: excludedExtras, extraTotal, taxAmt, grand: grandTotal } = totals;
+  const quoteNo = quoteData.quoteNo || 'Quote';
+  const advancePct = Math.min(100, Math.max(0, Number(quoteData.advancePct ?? 50) || 0));
+  // Recomputed from pct x total; payload advanceAmount is never trusted.
+  const advanceAmount = Math.min(grandTotal, advanceFor(grandTotal, advancePct));
+  const balanceAfterAdvance = Math.max(0, grandTotal - advanceAmount);
+  const expiryDate = quoteData.expiresAt ? new Date(quoteData.expiresAt) : null;
+  const expired = expiryDate && Number.isFinite(expiryDate.getTime()) && expiryDate.getTime() < Date.now();
+  const expiryLabel = expiryDate && Number.isFinite(expiryDate.getTime())
+    ? expiryDate.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+    : null;
   const thisGateKey = gateKey({ quoteNo, clientName: quoteData.clientName, total: grandTotal });
   const [gateStore, setGateStore] = useState(loadGateStore);
   const gateEntry = getGateEntry(gateStore, thisGateKey);
@@ -52,11 +55,11 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   // QR is for the ADVANCE to start work, not the full total.
   const qrUrl =
-    currency === 'INR'
+    currency === 'INR' && gateStatus !== 'advance_confirmed'
       ? buildUpiQrDataUrl(validPaymentInfo, quoteData.freelancerName, advanceAmount)
       : '';
 
-  const canSign = signMode === 'type' ? typedSignature.trim().length >= 2 : hasDrawn;
+  const canSign = !expired && (signMode === 'type' ? typedSignature.trim().length >= 3 : hasDrawn);
 
   const handlePaperMove = (e) => {
     if (e.pointerType === 'touch' || !paperRef.current) return;
@@ -136,10 +139,10 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
     });
     setApprovedAt(stamp);
     updateGate('approved_advance_pending', { approvedAt: new Date().toISOString() });
-    onToast?.(`Countersigned #${quoteNo} — advance ${formatCurrency(advanceAmount, currency)} pending`);
+    onToast?.(`Demo confirmation #${quoteNo} — advance ${formatCurrency(advanceAmount, currency)} pending`);
   };
 
-  const approvalMessage = `Countersigned Change-Order #${quoteNo} (${quoteData.projectTitle}) — Signed by ${
+  const approvalMessage = `Demo confirmation (not legally binding) for change order #${quoteNo} (${quoteData.projectTitle}) — Confirmed by ${
     typedSignature.trim() || quoteData.clientName || 'Client'
   } on ${approvedAt}. Updated Total: ${formatCurrency(grandTotal, currency)}. Advance to start: ${formatCurrency(advanceAmount, currency)} (${advanceLabel(grandTotal, advancePct, currency)}).${
     gateStatus === 'advance_confirmed' ? ' Advance confirmed — work unlocked.' : ' Approved to proceed after advance.'
@@ -164,6 +167,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
           price_basis: e.price_basis,
           price_book_label: e.price_book_label,
           included: true,
+          quantity: e.quantity,
         })),
         rate: extras[0]?.rate || 0,
         taxRate,
@@ -188,15 +192,6 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
 
   return (
     <div className="max-w-xl mx-auto py-6 px-3 sm:px-4 space-y-4 overflow-x-clip">
-      {onExit && (
-        <button
-          onClick={onExit}
-          className="no-print text-xs font-semibold text-[#5C636E] hover:text-[#111315] border border-[#E5E3DC] bg-white px-3 py-1.5 rounded-lg transition"
-        >
-          Back to workspace
-        </button>
-      )}
-
       <div className="stage-3d">
         <div
           ref={paperRef}
@@ -210,16 +205,23 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 {quoteData.freelancerName || 'Freelancer Studio'}
               </div>
               <h1 className="font-serif-display text-3xl text-[#111315] mt-1 leading-tight">
-                {approvedAt ? 'Countersigned Change Order' : 'Change-Order Approval'}
+                {approvedAt ? 'Demo Confirmation Received' : 'Change-Order Approval'}
               </h1>
               <p className="text-xs text-[#5C636E] mt-1">
                 Prepared for{' '}
                 <strong className="text-[#111315]">{quoteData.clientName || 'Client'}</strong> ·{' '}
                 {quoteData.projectTitle || 'Project Update'}
               </p>
-              <p className="text-[11px] text-[#5C636E] mt-1">
-                This is the client approval page from your freelancer's link. After approving,
-                send the confirmation text back so they can lock this in.
+              <p className="text-sm text-[#3F4650] mt-2 leading-relaxed">
+                Demo confirmation — not legally binding, payment verified manually.
+                After confirming, send the confirmation text back to your freelancer.
+              </p>
+              <p className="text-sm text-[#3F4650] mt-1">
+                {expired
+                  ? `This quote expired on ${expiryLabel}. Ask your freelancer for a fresh link.`
+                  : expiryLabel
+                    ? `Valid until ${expiryLabel} (7 days).`
+                    : 'Valid for 7 days from the date this link was sent.'}
               </p>
             </div>
             <div className="text-right space-y-1 shrink-0">
@@ -227,7 +229,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 #{quoteNo}
               </span>
               <div className="text-[10px] font-mono uppercase tracking-wider text-[#5C636E]">
-                Priced by hours × rate
+                Extra work priced before it starts
               </div>
             </div>
           </div>
@@ -246,13 +248,13 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 className="flex justify-between items-start gap-4 py-2 border-b border-[#F1EFE9]"
               >
                 <div>
-                  <div className="font-semibold text-[#111315]">+ {ex.title}</div>
+                  <div className="font-semibold text-[#111315]">{lineAmount(ex) < 0 ? '- ' : '+ '}{ex.title}</div>
                   <div className="text-xs font-mono text-[#5C636E]">
-                    {priceMathLabel(ex, ex.rate, currency)}
+                    {receiptLineLabel(ex, ex.rate)}
                   </div>
                 </div>
                 <span className="font-mono font-semibold text-[#0F766E]">
-                  +{formatCurrency(ex.price, currency)}
+                  {lineAmount(ex) === 0 ? 'Free' : lineAmount(ex) < 0 ? `-${formatCurrency(Math.abs(lineAmount(ex)), currency)}` : `+${formatCurrency(lineAmount(ex), currency)}`}
                 </span>
               </div>
             ))}
@@ -265,7 +267,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 <div>
                   <div className="font-semibold text-[#5C636E] line-through">{ex.title} (not included)</div>
                   <div className="text-xs font-mono text-[#5C636E]">
-                    {priceMathLabel(ex, ex.rate, currency)} — excluded from total
+                    {receiptLineLabel(ex, ex.rate)} — excluded from total
                   </div>
                 </div>
                 <span className="font-mono font-semibold text-[#5C636E]">Not included</span>
@@ -273,11 +275,11 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
             ))}
             <div className="flex justify-between py-1 text-[#0F766E] font-semibold">
               <span>Added scope</span>
-              <span className="font-mono">{addedScopeEquation(includedExtras, currency)}</span>
+              <span className="font-mono">{addedScopeEquation(includedExtras.filter((e) => !isDiscountItem(e)), currency)}{totals.discountTotal ? ` ${formatCurrency(totals.discountTotal, currency)} = ${formatCurrency(extraTotal, currency)}` : ''}</span>
             </div>
             {taxRate > 0 && (
               <div className="flex justify-between py-1 text-[#5C636E]">
-                <span>{taxLabel(taxRate, extraTotal, taxAmt, currency)}</span>
+                <span>GST {taxRate}% on added scope only ({formatCurrency(extraTotal, currency)})</span>
                 <span className="font-mono">{formatCurrency(taxAmt, currency)}</span>
               </div>
             )}
@@ -293,10 +295,18 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 <span>Advance to start ({advancePct}%)</span>
                 <span className="font-mono">{formatCurrency(advanceAmount, currency)}</span>
               </div>
-              <p className="text-[11px] text-[#047857]">
+              <p className="text-sm text-[#047857]">
                 {advanceLabel(grandTotal, advancePct, currency)}. Work starts after approval and
                 advance confirmation.
               </p>
+              <div className="flex justify-between text-sm font-semibold text-[#065F46]">
+                <span>Balance after advance</span>
+                <span className="font-mono">{formatCurrency(balanceAfterAdvance, currency)}</span>
+              </div>
+            </div>
+            <div className="rounded-xl bg-[#FAF9F6] border border-[#E5E3DC] px-4 py-3 text-sm leading-relaxed text-[#3F4650]">
+              <p className="font-bold text-[#111315]">Terms</p>
+              <p>Demo confirmation — not legally binding, payment verified manually. Advance {advancePct}% ({formatCurrency(advanceAmount, currency)}) to start; balance {formatCurrency(balanceAfterAdvance, currency)} due within 7 days. GST, if shown, applies to added scope only. {expiryLabel ? `This quote is valid until ${expiryLabel}.` : 'This quote is valid for 7 days from the date it was sent.'}</p>
             </div>
             <div className="space-y-2 no-print">
               <ol className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
@@ -318,16 +328,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 verify UPI payments yet.
               </p>
               {gateStatus === 'approved_advance_pending' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateGate('advance_confirmed', { confirmedAt: new Date().toISOString() });
-                    onToast?.('Advance confirmed — work unlocked');
-                  }}
-                  className="min-h-[44px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold px-4 transition"
-                >
-                  I received the advance
-                </button>
+                <p className="text-sm text-[#3F4650]">Advance pending — your freelancer confirms payment manually once received.</p>
               )}
               {gateStatus === 'advance_confirmed' && (
                 <p className="text-xs font-bold text-[#065F46]">Advance confirmed — work unlocked.</p>
@@ -367,7 +368,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
           {!approvedAt ? (
             <div className="rounded-xl border border-[#E5E3DC] bg-[#FAF9F6] p-4 space-y-3 no-print">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#111315]">Client Signature</span>
+                <span className="text-sm font-bold text-[#111315]">Type your full name to confirm (minimum 3 characters)</span>
                 <div className="inline-flex bg-[#EFEDE6] rounded-lg p-0.5 text-[11px] font-semibold">
                   <button
                     type="button"
@@ -395,9 +396,12 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                   <input
                     value={typedSignature}
                     onChange={(e) => setTypedSignature(e.target.value)}
-                    placeholder="Type full name to sign"
+                    placeholder="Your full name"
                     className="w-full rounded-lg border border-[#E5E3DC] bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#111315]"
                   />
+                  {typedSignature.trim().length > 0 && typedSignature.trim().length < 3 && (
+                    <p className="text-sm text-rose-700">Please type your full name — at least 3 characters.</p>
+                  )}
                   <div className="rounded-lg bg-white border border-dashed border-[#CBD5E1] px-4 py-3 text-center">
                     <span className="font-serif-display italic text-2xl text-[#111315]">
                       {typedSignature.trim() || 'Your signature preview'}
@@ -435,7 +439,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
                 onClick={handleSignAndApprove}
                 className="w-full rounded-xl bg-[#111315] hover:bg-[#23272B] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm py-3.5 transition"
               >
-                Sign &amp; Approve Change Order ({formatCurrency(grandTotal, currency)})
+                {expired ? 'Quote expired — ask for a fresh link' : `Confirm demo approval (${formatCurrency(grandTotal, currency)})`}
               </button>
             </div>
           ) : (
@@ -443,7 +447,7 @@ export default function ClientApprovalView({ quoteData, onExit, onToast }) {
               <div className="rounded-xl bg-[#F0FDF4] border border-[#A7F3D0] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-[#065F46]">
-                    Countersigned &amp; Approved
+                    Demo confirmation received
                   </div>
                   <div className="text-xs text-[#047857]">
                     Signed by{' '}

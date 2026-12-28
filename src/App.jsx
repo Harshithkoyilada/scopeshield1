@@ -9,19 +9,22 @@ import ClientDashboard from './components/ClientDashboard';
 import {
   loadProfile, saveProfile, clearProfile, loadPriceBook, savePriceBook, resetPriceBook,
 } from './utils/profile';
-import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from './utils/pricing';
+import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation } from './utils/pricing';
+import * as pricingModule from './utils/pricing';
 import {
   loadMemory, saveMemory, recordAudit, deleteClient, listClientSummaries, setMemoryAuditStatus,
+  updateLatestReceiptTotals, clientStorageKey, isGenericClientName,
 } from './utils/scopeMemory';
 import {
-  advanceFor, advanceLabel, gateKey, gateStatusLabel,
+  advanceFor, gateKey, gateStatusLabel,
   loadGateStore, saveGateStore, getGateEntry, setGateStatus,
 } from './utils/advance';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from './utils/receipt';
 import { clientPattern } from './utils/judgeProof';
 import {
   loadClientRegistry, saveClientRegistry, addClient, removeClient,
-  buildClientDashboard, profileIsSetUp,
+  buildClientDashboard, profileIsSetUp, nextQuoteId,
+  loadWorkspaceSnapshot, saveWorkspaceSnapshot,
 } from './utils/clientStore';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
@@ -42,23 +45,124 @@ function loadHistory() {
   try {
     const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (e) =>
-        e &&
-        typeof e === 'object' &&
-        typeof e.clientName === 'string' &&
-        Number.isFinite(Number(e.grand))
-    );
+    const seenQuotes = new Set();
+    return parsed.filter((e) => {
+      if (
+        !e ||
+        typeof e !== 'object' ||
+        typeof e.clientName !== 'string' ||
+        !Number.isFinite(Number(e.grand))
+      ) {
+        return false;
+      }
+      const key = e.quoteNo || e.id;
+      if (key && seenQuotes.has(key)) return false;
+      if (key) seenQuotes.add(key);
+      return true;
+    });
   } catch {
     return [];
   }
 }
 
+const EMPTY_REPLIES = { friendly: '', firm: '', agency: '' };
+const EMPTY_REPLY_AUDIT = {
+  score: 0,
+  verdict: 'No reply yet',
+  note: 'Run a scope audit and the client reply will appear here.',
+};
+
+const sameClient = (a, b) =>
+  Boolean(a && b) && clientStorageKey(a) === clientStorageKey(b);
+
+// Money inputs: pricing.parseMoneyInput when available, local fallback
+// otherwise. Negatives and oversized values are rejected with a specific
+// message — never sign-stripped or silently rounded into another amount.
+function parseMoneyInputSafe(value, { label = 'Amount', max = 100000000 } = {}) {
+  const raw = String(value ?? '').trim();
+  if (raw === '') return { ok: true, value: 0 };
+  if (/^-/.test(raw.replace(/^[\u20B9$\s]+/, ''))) {
+    return { ok: false, error: `${label} cannot be negative — enter 0 or more.` };
+  }
+  let parsed = null;
+  if (/^\d+\.$/.test(raw.replace(/[\u20B9$\s,]/g, ''))) {
+    parsed = Number(raw.replace(/[^\d.]/g, '')); // mid-typing "1500."
+  } else if (typeof pricingModule.parseMoneyInput === 'function') {
+    try {
+      const out = pricingModule.parseMoneyInput(raw);
+      if (typeof out === 'number') parsed = out;
+      else if (out && typeof out === 'object' && out.ok !== false) {
+        const candidate = Number(out.value ?? out.amount);
+        if (Number.isFinite(candidate)) parsed = candidate;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+  if (parsed === null) {
+    const cleaned = raw.replace(/[\u20B9$\s,]/g, '');
+    if (!/^\d+(\.\d{1,2})?$/.test(cleaned)) {
+      return { ok: false, error: `${label} must be a plain number like 1500 or 1500.50.` };
+    }
+    parsed = Number(cleaned);
+  }
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { ok: false, error: `${label} cannot be negative — enter 0 or more.` };
+  }
+  if (parsed > max) {
+    return {
+      ok: false,
+      error: `${label} looks too large (max ${max.toLocaleString('en-IN')}) — check for an extra zero.`,
+    };
+  }
+  return { ok: true, value: Math.round(parsed * 100) / 100 };
+}
+
+// Agreed-scope coverage: pricing.applyAgreedScopeCoverage when available;
+// conservative local fallback (exact title/quote found in agreed scope
+// text) so covered work is priced free either way.
+function applyAgreedScopeCoverageSafe(items, agreedScopeText) {
+  const list = Array.isArray(items) ? items : [];
+  if (typeof pricingModule.applyAgreedScopeCoverage === 'function') {
+    try {
+      const out = pricingModule.applyAgreedScopeCoverage(list, agreedScopeText);
+      if (Array.isArray(out)) return out;
+      if (out && Array.isArray(out.items)) return out.items;
+    } catch {
+      // fall through to local coverage
+    }
+  }
+  const scope = String(agreedScopeText || '').toLowerCase();
+  if (!scope.trim()) return list;
+  return list.map((item) => {
+    if (!item || item.category === 'in_scope') return item;
+    const title = String(item.title || '').trim().toLowerCase();
+    const quote = String(item.client_quote || '').trim().toLowerCase();
+    const covered =
+      (title.length >= 4 && scope.includes(title)) ||
+      (quote.length >= 8 && scope.includes(quote));
+    return covered
+      ? { ...item, category: 'in_scope', suggested_price: 0, price: 0, flat_fee: true }
+      : item;
+  });
+}
+
+function memoryHasQuote(memory, clientName, quoteNo) {
+  if (!quoteNo) return false;
+  const client = memory?.clients?.[clientStorageKey(clientName)];
+  return Boolean(client?.audits?.some((a) => a.quoteNo === quoteNo || a.id === quoteNo));
+}
+
 // POST /api/audit with a timeout and safe JSON parsing, so a platform
 // HTML error page (413/504) or a hung request shows a friendly message.
-async function postAudit(body) {
+async function postAudit(body, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45000);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     const res = await fetch('/api/audit', {
       method: 'POST',
@@ -83,6 +187,7 @@ async function postAudit(body) {
     throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener?.('abort', onExternalAbort);
   }
 }
 
@@ -249,47 +354,107 @@ function buildAnnotatedSegments(chatText, items) {
   return segments;
 }
 
+// Money/number input that keeps the typed text while focused, so
+// decimals (1500.50) and rejected negatives behave sanely instead of
+// the controlled numeric value rewriting keystrokes.
+function MoneyInput({ value, onChange, className, id, ariaLabel, invalid }) {
+  const [raw, setRaw] = useState(() => String(value ?? 0));
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setRaw(String(value ?? 0));
+  }, [value]);
+  return (
+    <input
+      id={id}
+      type="text"
+      inputMode="decimal"
+      value={raw}
+      aria-label={ariaLabel}
+      aria-invalid={Boolean(invalid)}
+      onFocus={() => {
+        focusedRef.current = true;
+        setRaw(Number(value) === 0 ? '' : String(value ?? ''));
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        setRaw(String(value ?? 0));
+      }}
+      onChange={(e) => {
+        setRaw(e.target.value);
+        onChange(e);
+      }}
+      className={className}
+    />
+  );
+}
+
 export default function App() {
   const sharedQuote = useMemo(() => decodeQuoteFromUrl(), []);
 
-  const [presetKey, setPresetKey] = useState('video');
+  const [initialWorkspace] = useState(loadWorkspaceSnapshot);
+  const [presetKey, setPresetKey] = useState('');
   const [mobilePane, setMobilePane] = useState('chat');
   const [leftMode, setLeftMode] = useState('redline'); // 'redline' | 'edit'
   const [rightFace, setRightFace] = useState('invoice'); // 'invoice' | 'reply'
   const pricingMode = 'hourly'; // one price truth: hours × rate (value pricing removed from main flow)
   const [clientPreviewOpen, setClientPreviewOpen] = useState(Boolean(sharedQuote));
   const [hoveredId, setHoveredId] = useState(null);
-  const [scopeExpanded, setScopeExpanded] = useState(false);
+  const [scopeExpanded, setScopeExpanded] = useState(!initialWorkspace?.form?.originalScope);
 
   const [profile, setProfile] = useState(loadProfile);
   const [priceBook, setPriceBook] = useState(loadPriceBook);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [approvalUrl, setApprovalUrl] = useState('');
-  const advancePct = profile.advancePct ?? 50;
+  const advancePct = Math.min(100, Math.max(0, Number(profile.advancePct ?? 50) || 0));
 
-  const [form, setForm] = useState(() => ({
-    quoteNo: PRESETS.video.quoteNo,
-    projectTitle: PRESETS.video.projectTitle,
-    freelancerName: profile.displayName || PRESETS.video.freelancerName,
-    clientName: PRESETS.video.clientName,
-    originalDeal: PRESETS.video.originalDeal,
-    hourlyRate: profile.hourlyRate || PRESETS.video.hourlyRate,
-    currency: PRESETS.video.currency,
-    originalScope: PRESETS.video.originalScope,
-    clientChat: PRESETS.video.clientChat,
-  }));
+  // Reload restores the user's workspace; first visit starts blank.
+  // Demo data loads only via an explicit sample tap.
+  const [form, setForm] = useState(
+    () =>
+      initialWorkspace?.form || {
+        quoteNo: nextQuoteId(),
+        projectTitle: '',
+        freelancerName: profile.displayName || '',
+        clientName: '',
+        originalDeal: 0,
+        hourlyRate: profile.hourlyRate || 0,
+        currency: 'INR',
+        originalScope: '',
+        clientChat: '',
+      }
+  );
 
-  const [items, setItems] = useState(() => PRESETS.video.items.map((i) => ({ ...i })));
-  const [replies, setReplies] = useState(() => ({ ...PRESETS.video.replies }));
-  const [replyAudit, setReplyAudit] = useState(() => ({ ...PRESETS.video.replyAudit }));
+  const [items, setItems] = useState(() => initialWorkspace?.items || []);
+  const [replies, setReplies] = useState(() => initialWorkspace?.replies || { ...EMPTY_REPLIES });
+  const [replyAudit, setReplyAudit] = useState(
+    () => initialWorkspace?.replyAudit || { ...EMPTY_REPLY_AUDIT }
+  );
+  // Client isolation: selectedClientName is who you picked in the
+  // dashboard; receiptClientName is who the current receipt belongs to.
+  // They may differ — the receipt is never silently re-billed.
+  const [selectedClientName, setSelectedClientName] = useState(
+    () => initialWorkspace?.selectedClientName || initialWorkspace?.form?.clientName || ''
+  );
+  const [receiptClientName, setReceiptClientName] = useState(
+    () => initialWorkspace?.receiptClientName || initialWorkspace?.form?.clientName || ''
+  );
+  const [isSampleReceipt, setIsSampleReceipt] = useState(false);
+  const [alreadyPaid, setAlreadyPaid] = useState(() => initialWorkspace?.alreadyPaid || 0);
+  const [fieldErrors, setFieldErrors] = useState({});
+  const [pendingSampleKey, setPendingSampleKey] = useState('');
+  const [memoryDeleteKey, setMemoryDeleteKey] = useState('');
   const [tone, setTone] = useState('friendly');
   const [customReplyText, setCustomReplyText] = useState('');
   const [replyEdited, setReplyEdited] = useState(false);
   const [isAutoFixing, setIsAutoFixing] = useState(false);
   const [autoFixBadge, setAutoFixBadge] = useState('');
 
-  const [taxRate, setTaxRate] = useState(() => profile.taxRate || 0);
-  const [paymentInfo, setPaymentInfo] = useState(() => profile.upiId || '');
+  const [taxRate, setTaxRate] = useState(() =>
+    Math.min(28, Math.max(0, Number(initialWorkspace?.taxRate ?? profile.taxRate) || 0))
+  );
+  const [paymentInfo, setPaymentInfo] = useState(
+    () => initialWorkspace?.paymentInfo ?? profile.upiId ?? ''
+  );
 
   // Multimodal media inputs: Screenshot + Voice Note / Mic Recording
   const [screenshotName, setScreenshotName] = useState('');
@@ -306,7 +471,10 @@ export default function App() {
 
   const [isAuditing, setIsAuditing] = useState(false);
   const [auditError, setAuditError] = useState('');
-  const [auditModeBadge, setAuditModeBadge] = useState('Demo preset');
+  const [auditModeBadge, setAuditModeBadge] = useState(
+    () => initialWorkspace?.auditModeBadge || 'New requirement'
+  );
+  const [auditStage, setAuditStage] = useState('');
 
   const [scopeMemory, setScopeMemory] = useState(loadMemory);
   const [clientRegistry, setClientRegistry] = useState(loadClientRegistry);
@@ -323,6 +491,13 @@ export default function App() {
 
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef(null);
+  const auditAbortRef = useRef(null);
+  const auditCancelledRef = useRef(false);
+  const lastChatAuditRef = useRef({ id: '', quoteNo: '' });
+  const recordedQuoteRef = useRef(
+    initialWorkspace?.items?.length ? initialWorkspace.form.quoteNo : ''
+  );
+  const receiptSyncSigRef = useRef('');
   const paperRef = useRef(null);
   const recorderRef = useRef(null);
   const recordTimerRef = useRef(null);
@@ -382,11 +557,21 @@ export default function App() {
     [items]
   );
 
+  const isUSD = form.currency === 'USD';
+  // USD is an approximate receipt-only view (approx \u20B983 = $1): no GST,
+  // no UPI QR, no advance QR. INR carries GST + UPI.
+  const effectiveTaxRate = isUSD ? 0 : Math.min(28, Math.max(0, Number(taxRate) || 0));
   const { extraTotal, taxAmt, grand: grandTotal } = computeTotals({
     deal: form.originalDeal,
     items: extras,
-    taxRate,
+    taxRate: effectiveTaxRate,
   });
+  const workspaceEmpty =
+    items.length === 0 && !form.clientChat.trim() && !(Number(form.originalDeal) > 0);
+  const viewingOtherClient =
+    Boolean(selectedClientName && receiptClientName) &&
+    !sameClient(selectedClientName, receiptClientName);
+  const showReceipt = !viewingOtherClient && !workspaceEmpty;
   const extraFormatted = formatCurrency(extraTotal, form.currency);
   const grandFormatted = formatCurrency(grandTotal, form.currency);
 
@@ -405,7 +590,13 @@ export default function App() {
     return evaluateReplyLive(customReplyText, grandFormatted);
   }, [replyEdited, customReplyText, grandFormatted, replyAudit, autoFixBadge]);
 
-  const advanceAmount = advanceFor(grandTotal, advancePct);
+  const advanceGross = advanceFor(grandTotal, advancePct);
+  // Advance due = advance % of updated total minus what the client
+  // already paid. No extras -> no advance to collect for extra work.
+  const advanceAmount =
+    extras.length > 0 && extraTotal > 0
+      ? Math.max(0, advanceGross - (Number(alreadyPaid) || 0))
+      : 0;
   const paymentInfoTrimmed = paymentInfo.trim();
   const paymentInfoValid = isValidUpiIdForQr(paymentInfoTrimmed);
   const paymentInfoError =
@@ -418,9 +609,87 @@ export default function App() {
   const currentGateKey = gateKey({ quoteNo: form.quoteNo, clientName: form.clientName, total: grandTotal });
   const gateEntry = getGateEntry(gateStore, currentGateKey);
   const qrUrl = useMemo(() => {
-    if (form.currency !== 'INR') return '';
+    // QR only when there is priced extra work and an advance still due.
+    if (form.currency !== 'INR' || extras.length === 0 || extraTotal <= 0 || advanceAmount <= 0) {
+      return '';
+    }
     return buildUpiQrDataUrl(validPaymentInfo, form.freelancerName, advanceAmount);
-  }, [validPaymentInfo, form.freelancerName, advanceAmount, form.currency]);
+  }, [validPaymentInfo, form.freelancerName, advanceAmount, form.currency, extras.length, extraTotal]);
+
+  // Persist the user's workspace so reload restores it (never the demo).
+  // Sample workspaces are not persisted: reload returns to real work.
+  useEffect(() => {
+    if (isSampleReceipt) return;
+    saveWorkspaceSnapshot({
+      form,
+      items,
+      replies,
+      replyAudit,
+      taxRate: effectiveTaxRate,
+      paymentInfo,
+      alreadyPaid,
+      receiptClientName,
+      selectedClientName,
+      auditModeBadge,
+    });
+  }, [
+    form,
+    items,
+    replies,
+    replyAudit,
+    effectiveTaxRate,
+    paymentInfo,
+    alreadyPaid,
+    receiptClientName,
+    selectedClientName,
+    auditModeBadge,
+    isSampleReceipt,
+  ]);
+
+  // GST/item/deal edits after an audit sync the stored receipt, so Scope
+  // Memory never keeps a stale total for this quote.
+  useEffect(() => {
+    if (isSampleReceipt || !receiptClientName) return;
+    if (recordedQuoteRef.current !== form.quoteNo) return;
+    if (!memoryHasQuote(scopeMemoryRef.current, receiptClientName, form.quoteNo)) return;
+    const sig = JSON.stringify([
+      form.quoteNo,
+      form.originalDeal,
+      extraTotal,
+      grandTotal,
+      effectiveTaxRate,
+      items.map((i) => [i.title, itemPrice(i), i.category, i.included !== false]),
+    ]);
+    if (sig === receiptSyncSigRef.current) return;
+    receiptSyncSigRef.current = sig;
+    const res = updateLatestReceiptTotals(scopeMemoryRef.current, receiptClientName, {
+      quoteNo: form.quoteNo,
+      deal: form.originalDeal,
+      addedScope: extraTotal,
+      total: grandTotal,
+      taxRate: effectiveTaxRate,
+      items: items.map((i) => ({
+        title: i.title,
+        price: itemPrice(i),
+        category: i.category,
+        included: i.included !== false,
+      })),
+    });
+    if (res.updated) {
+      scopeMemoryRef.current = res.memory;
+      setScopeMemory(res.memory);
+      saveMemory(res.memory);
+    }
+  }, [
+    items,
+    form.originalDeal,
+    form.quoteNo,
+    extraTotal,
+    grandTotal,
+    effectiveTaxRate,
+    isSampleReceipt,
+    receiptClientName,
+  ]);
 
   const updateGate = (status) => {
     const next = setGateStatus(gateStore, currentGateKey, status, {
@@ -429,25 +698,30 @@ export default function App() {
     });
     setGateStore(next);
     saveGateStore(next);
-    // A preset/demo receipt may reach approval/advance without a live audit.
-    // Record the current receipt first (labelled sample when demo) so Scope
-    // Memory never says "No clients yet" after advance confirmation.
-    const hasMemory = listClientSummaries(scopeMemoryRef.current).some(
-      (c) => c.name.trim().toLowerCase() === form.clientName.trim().toLowerCase()
-    );
-    if (!hasMemory) {
+    if (isSampleReceipt) {
+      // Demo gate moves locally only — samples never enter Scope Memory.
+      showToast(`${gateStatusLabel(status)} (sample — not saved to your totals)`);
+      return;
+    }
+    if (recordedQuoteRef.current !== form.quoteNo && extras.length > 0) {
       recordScopeMemory({
-        auditId: `gate-${currentGateKey}`,
-        clientName: form.clientName,
+        auditId: form.quoteNo,
+        quoteNo: form.quoteNo,
+        clientName: receiptClientName || form.clientName,
         deal: form.originalDeal,
         items,
-        taxRate,
-        sample: auditModeBadge === 'Demo preset',
+        taxRate: effectiveTaxRate,
+        sample: false,
         lastAsk: form.clientChat,
         status,
       });
     }
-    const memNext = setMemoryAuditStatus(scopeMemoryRef.current, form.clientName, null, status);
+    const memNext = setMemoryAuditStatus(
+      scopeMemoryRef.current,
+      receiptClientName || form.clientName,
+      form.quoteNo,
+      status
+    );
     scopeMemoryRef.current = memNext;
     setScopeMemory(memNext);
     saveMemory(memNext);
@@ -456,10 +730,12 @@ export default function App() {
 
   // Scope Memory recording: only completed audit runs, deduped by audit id
   // inside recordAudit so chat sync / price edits never double-count.
-  const recordScopeMemory = ({ auditId, clientName, deal, items: auditItems, taxRate: tr, sample, lastAsk, status = 'awaiting_approval' }) => {
+  const recordScopeMemory = ({ auditId, quoteNo, clientName, deal, items: auditItems, taxRate: tr, sample, lastAsk, status = 'awaiting_approval' }) => {
     const totals = computeTotals({ deal, items: auditItems, taxRate: tr });
     const result = recordAudit(scopeMemoryRef.current, {
-      id: auditId || `ws-${Date.now()}`,
+      id: auditId || quoteNo || form.quoteNo,
+      quoteNo: quoteNo || auditId || form.quoteNo,
+      taxRate: tr,
       clientName,
       date: new Date().toISOString(),
       deal,
@@ -478,12 +754,16 @@ export default function App() {
     scopeMemoryRef.current = result.memory;
     setScopeMemory(result.memory);
     saveMemory(result.memory);
-    // Receipt always lands under a known client in the dashboard.
-    setClientRegistry((prev) => {
-      const { registry, added } = addClient(prev, clientName);
-      if (added) saveClientRegistry(registry);
-      return added ? registry : prev;
-    });
+    if (!sample) recordedQuoteRef.current = quoteNo || auditId || form.quoteNo;
+    // Real receipts land under a known client; samples and generic names
+    // never create dashboard cards.
+    if (!sample && !isGenericClientName(clientName)) {
+      setClientRegistry((prev) => {
+        const { registry, added } = addClient(prev, clientName);
+        if (added) saveClientRegistry(registry);
+        return added ? registry : prev;
+      });
+    }
     return result.summary;
   };
 
@@ -498,6 +778,22 @@ export default function App() {
     year: 'numeric',
   });
 
+  const workspaceHasUserWork =
+    !isSampleReceipt &&
+    (items.length > 0 ||
+      Boolean(form.clientChat.trim()) ||
+      Boolean(form.originalScope.trim()) ||
+      Number(form.originalDeal) > 0);
+
+  // Sample loads warn first when they would cover real work on screen.
+  const requestLoadPreset = (key) => {
+    if (workspaceHasUserWork) {
+      setPendingSampleKey(key);
+      return;
+    }
+    handleLoadPreset(key);
+  };
+
   const handleLoadPreset = (key) => {
     const p = PRESETS[key];
     if (!p) return;
@@ -511,6 +807,7 @@ export default function App() {
       if (recordTimerRef.current) clearInterval(recordTimerRef.current);
       if (recordStopTimerRef.current) clearTimeout(recordStopTimerRef.current);
     }
+    setPendingSampleKey('');
     setPresetKey(key);
     setLeftMode('redline');
     setRightFace('invoice');
@@ -525,8 +822,17 @@ export default function App() {
     setAudioBase64('');
     setReplyEdited(false);
     setAutoFixBadge('');
+    setApprovalUrl('');
+    setAlreadyPaid(0);
+    setTaxRate(0);
+    setFieldErrors({});
+    const sampleQuoteNo = nextQuoteId();
+    setIsSampleReceipt(true);
+    setReceiptClientName(p.clientName);
+    setSelectedClientName(p.clientName);
+    recordedQuoteRef.current = '';
     setForm({
-      quoteNo: p.quoteNo,
+      quoteNo: sampleQuoteNo,
       projectTitle: p.projectTitle,
       freelancerName: profile.displayName || p.freelancerName,
       clientName: p.clientName,
@@ -537,9 +843,16 @@ export default function App() {
       clientChat: p.clientChat,
     });
     setItems(p.items.map((i) => ({ ...i })));
-    setReplies({ ...p.replies });
+    setReplies(
+      Object.fromEntries(
+        Object.entries(p.replies).map(([toneKey, text]) => [
+          toneKey,
+          String(text).replaceAll(p.quoteNo, sampleQuoteNo),
+        ])
+      )
+    );
     setReplyAudit({ ...p.replyAudit });
-    showToast(`Loaded ${p.label} redline (#${p.quoteNo})`);
+    showToast(`Loaded ${p.label} sample (#${sampleQuoteNo}) — sample only, not saved to totals`);
   };
 
   const handleToggleItem = (id) => {
@@ -559,7 +872,17 @@ export default function App() {
   };
 
   const handleUpdateHours = (id, val) => {
-    const hrs = Math.max(0, Number(val) || 0);
+    const raw = String(val ?? '').trim();
+    if (/^-/.test(raw)) {
+      setFieldErrors((f) => ({ ...f, hours: 'Hours cannot be negative — enter 0 or more.' }));
+      return;
+    }
+    const hrs = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(hrs) || hrs > 1000) {
+      setFieldErrors((f) => ({ ...f, hours: 'Hours must be a number up to 1000.' }));
+      return;
+    }
+    setFieldErrors((f) => ({ ...f, hours: '' }));
     setItems((prev) =>
       prev.map((it) =>
         it.id === id
@@ -575,7 +898,13 @@ export default function App() {
   };
 
   const handleUpdateActivePrice = (id, val) => {
-    const price = Math.max(0, Number(val) || 0);
+    const parsed = parseMoneyInputSafe(val, { label: 'Item price', max: 100000000 });
+    if (!parsed.ok) {
+      setFieldErrors((f) => ({ ...f, itemPrice: parsed.error }));
+      return;
+    }
+    setFieldErrors((f) => ({ ...f, itemPrice: '' }));
+    const price = parsed.value;
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id) return it;
@@ -751,6 +1080,38 @@ export default function App() {
     }
   };
 
+  const handleMoneyField = (field, label, max) => (e) => {
+    const parsed = parseMoneyInputSafe(e.target.value, { label, max });
+    if (!parsed.ok) {
+      setFieldErrors((f) => ({ ...f, [field]: parsed.error }));
+      return;
+    }
+    setFieldErrors((f) => ({ ...f, [field]: '' }));
+    if (field === 'alreadyPaid') {
+      setAlreadyPaid(parsed.value);
+      return;
+    }
+    setForm((f) => ({ ...f, [field]: parsed.value }));
+  };
+
+  const handleTaxRateInput = (e) => {
+    const raw = String(e.target.value ?? '').trim();
+    if (/^-/.test(raw)) {
+      setFieldErrors((f) => ({ ...f, taxRate: 'GST % cannot be negative — enter 0 to 28.' }));
+      return;
+    }
+    const n = raw === '' ? 0 : Number(raw);
+    if (!Number.isFinite(n) || n > 28) {
+      setFieldErrors((f) => ({
+        ...f,
+        taxRate: `GST % must be between 0% and 28% — you entered ${raw}%.`,
+      }));
+      return;
+    }
+    setFieldErrors((f) => ({ ...f, taxRate: '' }));
+    setTaxRate(n);
+  };
+
   const handleCurrencyChange = (curr) => {
     if (curr === form.currency) return;
     // Convert stored amounts (approx ₹83 = $1) instead of only relabelling.
@@ -769,37 +1130,81 @@ export default function App() {
         value_price: conv(i.value_price),
       }))
     );
-    showToast(`Switched to ${curr} (converted at approx ₹83 = $1)`);
+    setAlreadyPaid((prev) => conv(prev));
+    setApprovalUrl('');
+    showToast(
+      curr === 'USD'
+        ? 'USD view is approx (\u20B983 = $1), receipt only — GST and UPI QR stay on INR receipts'
+        : 'Back to INR (converted at approx \u20B983 = $1) — GST and UPI QR available'
+    );
+  };
+
+  const handleCancelAudit = () => {
+    auditCancelledRef.current = true;
+    auditAbortRef.current?.abort();
   };
 
   const handleRunLiveAudit = async () => {
+    if (!form.clientName.trim()) {
+      setAuditError('Client name is empty — add who this receipt is for first.');
+      setScopeExpanded(true);
+      return;
+    }
+    if (isGenericClientName(form.clientName)) {
+      setAuditError('Use the client\u2019s real name, not \u201cClient\u201d — the receipt saves under this name.');
+      setScopeExpanded(true);
+      return;
+    }
     if (!form.originalScope.trim()) {
-      setAuditError('Add your original agreed scope first.');
+      setAuditError('Add the agreed scope first — what the original deal already covers (free).');
+      setScopeExpanded(true);
       return;
     }
     if (!form.clientChat.trim() && !screenshotBase64 && !audioBase64) {
       setAuditError('Paste a client message, upload a screenshot, or attach/record a voice note.');
       return;
     }
+    if (!(Number(form.hourlyRate) > 0)) {
+      setAuditError('Hourly rate is 0 — set your rate in Agreed scope & rate so extras can be priced.');
+      setScopeExpanded(true);
+      return;
+    }
 
     setIsAuditing(true);
     setAuditError('');
+    auditCancelledRef.current = false;
+    const controller = new AbortController();
+    auditAbortRef.current = controller;
+    const stages = [
+      'Reading the client ask\u2026',
+      'Checking agreed scope — covered work stays free\u2026',
+      'Pricing the extra work\u2026',
+    ];
+    let stageIdx = 0;
+    setAuditStage(stages[0]);
+    const stageTimer = setInterval(() => {
+      stageIdx = Math.min(stageIdx + 1, stages.length - 1);
+      setAuditStage(stages[stageIdx]);
+    }, 4000);
 
     try {
-      const { res, data } = await postAudit({
-        projectTitle: form.projectTitle,
-        originalScope: form.originalScope,
-        clientChat: form.clientChat,
-        screenshotBase64,
-        screenshotMimeType: screenshotMime,
-        audioBase64,
-        audioMimeType: audioMime,
-        hourlyRate: form.hourlyRate,
-        currency: form.currency,
-        originalDeal: form.originalDeal,
-        clientName: form.clientName,
-        priceBook,
-      });
+      const { res, data } = await postAudit(
+        {
+          projectTitle: form.projectTitle,
+          originalScope: form.originalScope,
+          clientChat: form.clientChat,
+          screenshotBase64,
+          screenshotMimeType: screenshotMime,
+          audioBase64,
+          audioMimeType: audioMime,
+          hourlyRate: form.hourlyRate,
+          currency: form.currency,
+          originalDeal: form.originalDeal,
+          clientName: form.clientName,
+          priceBook,
+        },
+        controller.signal
+      );
 
       if (!res.ok) {
         if (data?.fallbackAllowed) {
@@ -809,7 +1214,6 @@ export default function App() {
           );
           setAuditModeBadge('Audit failed — previous items shown');
           setLeftMode('redline');
-          setIsAuditing(false);
           return;
         }
         throw new Error([data?.error, data?.details].filter(Boolean).join(' — ') || 'Audit request failed.');
@@ -820,20 +1224,58 @@ export default function App() {
       if (data.transcript && (data.source === 'live_audio' || data.source === 'live_vision')) {
         setForm((f) => ({ ...f, clientChat: data.transcript }));
       }
-      if (Array.isArray(data.items)) {
-        setItems(data.items);
-        if (data.items.length === 0) {
+      const auditedItems = Array.isArray(data.items)
+        ? applyAgreedScopeCoverageSafe(data.items, form.originalScope)
+        : null;
+      if (auditedItems) {
+        if (auditedItems.length === 0) {
           setAuditError('Audit ran but found no distinct client requests in that chat.');
         } else {
+          // Every new audit is a new receipt with its own quote id, so
+          // approval/advance gates never inherit from an older receipt.
+          const quoteNo = nextQuoteId();
+          setItems(auditedItems);
+          setForm((f) => ({ ...f, quoteNo }));
+          setReceiptClientName(form.clientName);
+          setSelectedClientName(form.clientName);
+          setAlreadyPaid(0);
+          setApprovalUrl('');
           recordScopeMemory({
-            auditId: `ws-${Date.now()}`,
+            auditId: quoteNo,
+            quoteNo,
             clientName: form.clientName,
             deal: form.originalDeal,
-            items: data.items,
-            taxRate,
-            sample: auditModeBadge === 'Demo preset',
+            items: auditedItems,
+            taxRate: effectiveTaxRate,
+            sample: isSampleReceipt,
             lastAsk: form.clientChat,
           });
+          if (data.warning) showToast(data.warning);
+          if (data.replies) {
+            setReplies(
+              Object.fromEntries(
+                Object.entries(data.replies).map(([toneKey, text]) => [
+                  toneKey,
+                  String(text).replaceAll(form.quoteNo, quoteNo).replaceAll('SS-104', quoteNo),
+                ])
+              )
+            );
+            setReplyEdited(false);
+            setAutoFixBadge('');
+          }
+          if (data.reply_audit) setReplyAudit(data.reply_audit);
+          setAuditModeBadge(
+            data.provider === 'nvidia'
+              ? 'NVIDIA live'
+              : audioBase64
+              ? 'Gemini Audio live'
+              : screenshotBase64
+              ? 'Gemini Vision live'
+              : 'Gemini 2.5 live'
+          );
+          setLeftMode('redline');
+          showToast(`Audited ${auditedItems.length} client requests into #${quoteNo}`);
+          return;
         }
       }
       if (data.warning) showToast(data.warning);
@@ -842,31 +1284,28 @@ export default function App() {
         setReplyEdited(false);
         setAutoFixBadge('');
       }
-      if (data.reply_audit) {
-        setReplyAudit(data.reply_audit);
-      }
-      setAuditModeBadge(
-        data.provider === 'nvidia'
-          ? 'NVIDIA live'
-          : audioBase64
-          ? 'Gemini Audio live'
-          : screenshotBase64
-          ? 'Gemini Vision live'
-          : 'Gemini 2.5 live'
-      );
+      if (data.reply_audit) setReplyAudit(data.reply_audit);
       setLeftMode('redline');
-      showToast(`Audited ${data.items?.length || 0} client requests into #${form.quoteNo}`);
     } catch (err) {
-      setAuditError(err.message || 'Could not reach /api/audit. Check your connection.');
-      setAuditModeBadge('Audit failed — previous items shown');
+      if (auditCancelledRef.current) {
+        setAuditError('Audit cancelled — your previous items are unchanged.');
+        setAuditModeBadge('Audit cancelled');
+      } else {
+        setAuditError(err.message || 'Could not reach /api/audit. Check your connection.');
+        setAuditModeBadge('Audit failed — previous items shown');
+      }
     } finally {
+      clearInterval(stageTimer);
+      setAuditStage('');
+      auditAbortRef.current = null;
       setIsAuditing(false);
     }
   };
 
   const saveCurrentToHistory = () => {
+    if (isSampleReceipt || workspaceEmpty || viewingOtherClient) return;
     const entry = {
-      id: Date.now(),
+      id: form.quoteNo,
       quoteNo: form.quoteNo,
       date: new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }),
       projectTitle: form.projectTitle,
@@ -877,7 +1316,7 @@ export default function App() {
       grand: grandTotal,
       count: extras.length,
     };
-    const next = [entry, ...history].slice(0, 8);
+    const next = [entry, ...history.filter((h) => (h.quoteNo || h.id) !== form.quoteNo)].slice(0, 12);
     setHistory(next);
     try {
       localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
@@ -903,10 +1342,12 @@ export default function App() {
     originalDeal: form.originalDeal,
     currency: form.currency,
     pricingMode,
-    taxRate,
+    taxRate: effectiveTaxRate,
     paymentInfo: validPaymentInfo,
     advancePct: advancePct,
     advanceAmount,
+    advanceGross,
+    alreadyPaid: Number(alreadyPaid) || 0,
     extras: extras.map((e) => ({
       title: e.title,
       hours: e.estimated_hours,
@@ -920,6 +1361,10 @@ export default function App() {
   });
 
   const handleCopyShareLink = async () => {
+    if (!showReceipt) {
+      showToast('No receipt for the selected client yet — run an audit first');
+      return;
+    }
     const url = encodeQuoteToUrl(buildSharePayload());
     setApprovalUrl(url);
     saveCurrentToHistory();
@@ -948,7 +1393,7 @@ export default function App() {
   // Settings: profile defaults apply to workspace on save; explicit
   // workspace/chat values typed afterwards override them again.
   const applyProfileDefaults = (nextProfile) => {
-    setTaxRate(nextProfile.taxRate || 0);
+    setTaxRate(Math.min(28, Math.max(0, Number(nextProfile.taxRate) || 0)));
     if (nextProfile.upiId) setPaymentInfo(nextProfile.upiId);
     setForm((f) => ({
       ...f,
@@ -985,6 +1430,10 @@ export default function App() {
   };
 
   const handleCopyReply = async () => {
+    if (!displayedReply.trim()) {
+      showToast('No reply yet — run a scope audit first');
+      return;
+    }
     saveCurrentToHistory();
     try {
       await navigator.clipboard.writeText(displayedReply);
@@ -1002,10 +1451,13 @@ export default function App() {
     deal: form.originalDeal,
     items,
     rate: form.hourlyRate,
-    taxRate,
+    taxRate: effectiveTaxRate,
     upiId: validPaymentInfo,
     currency: form.currency,
     advancePct: advancePct,
+    advanceAmount,
+    advanceGross,
+    alreadyPaid: Number(alreadyPaid) || 0,
   });
 
   const handleReceiptImage = async () => {
@@ -1029,34 +1481,59 @@ export default function App() {
   // Chat bubble audit -> workspace sync. Additive: same state setters the
   // workspace audit uses, so invoice/reply/approval stay consistent.
   const handleChatAuditSync = (r) => {
+    const clientName = r.clientName || form.clientName;
+    const coveredItems = Array.isArray(r.items)
+      ? applyAgreedScopeCoverageSafe(r.items, r.scope || form.originalScope)
+      : null;
+    // Same chat audit synced twice keeps its quote; a new chat audit
+    // gets a fresh unique quote id.
+    const quoteNo =
+      r.auditId && lastChatAuditRef.current.id === r.auditId
+        ? lastChatAuditRef.current.quoteNo
+        : nextQuoteId();
+    if (r.auditId) lastChatAuditRef.current = { id: r.auditId, quoteNo };
     setForm((f) => ({
       ...f,
+      quoteNo,
       currency: 'INR',
       originalDeal: r.deal,
       hourlyRate: r.rate,
-      clientName: r.clientName || f.clientName,
+      clientName,
       projectTitle: r.projectTitle || f.projectTitle,
       originalScope: r.scope,
       clientChat: r.chat,
     }));
     if (r.upiId) setPaymentInfo(r.upiId);
-    if (Array.isArray(r.items)) setItems(r.items);
+    if (coveredItems) setItems(coveredItems);
     if (r.replies) {
-      setReplies(r.replies);
+      setReplies(
+        Object.fromEntries(
+          Object.entries(r.replies).map(([toneKey, text]) => [
+            toneKey,
+            String(text).replaceAll('SS-104', quoteNo),
+          ])
+        )
+      );
       setReplyEdited(false);
       setAutoFixBadge('');
     }
     if (r.replyAudit) setReplyAudit(r.replyAudit);
     setAuditError('');
+    setIsSampleReceipt(false);
+    setReceiptClientName(clientName);
+    setSelectedClientName(clientName);
+    setAlreadyPaid(0);
+    setApprovalUrl('');
     setAuditModeBadge(r.provider === 'nvidia' ? 'NVIDIA live' : 'Gemini 2.5 live');
     setLeftMode('redline');
-    if (Array.isArray(r.items) && r.items.length > 0) {
+    if (coveredItems && coveredItems.length > 0) {
       return recordScopeMemory({
-        auditId: r.auditId,
-        clientName: r.clientName || form.clientName,
+        auditId: quoteNo,
+        quoteNo,
+        clientName,
         deal: r.deal,
-        items: r.items,
-        taxRate,
+        items: coveredItems,
+        taxRate: effectiveTaxRate,
         sample: false,
         lastAsk: r.chat,
       });
@@ -1100,7 +1577,7 @@ export default function App() {
           onToast={showToast}
         />
         {toast && (
-          <div className="fixed bottom-4 right-4 z-50 pointer-events-none no-print">
+          <div className="fixed toast-safe right-4 left-4 sm:left-auto z-50 pointer-events-none no-print">
             <div className="toast-in rounded-xl bg-[#111315] text-[#F7F6F2] text-xs font-medium px-4 py-2.5 shadow-xl border border-white/10 max-w-sm">
               {toast}
             </div>
@@ -1114,37 +1591,101 @@ export default function App() {
   const dashboardClients = buildClientDashboard(scopeMemory, clientRegistry);
   const profileSetUp = profileIsSetUp(profile);
 
+  // Truly fresh requirement: clear deal/scope/extras/QR/share/reply,
+  // keep only the selected client and the freelancer's profile rate/UPI.
+  const startFreshWorkspace = (clientName) => {
+    setForm({
+      quoteNo: nextQuoteId(),
+      projectTitle: '',
+      freelancerName: profile.displayName || form.freelancerName || '',
+      clientName: clientName || '',
+      originalDeal: 0,
+      hourlyRate: profile.hourlyRate || form.hourlyRate || 0,
+      currency: 'INR',
+      originalScope: '',
+      clientChat: '',
+    });
+    setItems([]);
+    setReplies({ ...EMPTY_REPLIES });
+    setReplyAudit({ ...EMPTY_REPLY_AUDIT });
+    setAlreadyPaid(0);
+    setApprovalUrl('');
+    setTaxRate(Math.min(28, Math.max(0, Number(profile.taxRate) || 0)));
+    if (profile.upiId) setPaymentInfo(profile.upiId);
+    setScreenshotName('');
+    setScreenshotPreview('');
+    setScreenshotBase64('');
+    setAudioName('');
+    setAudioUrl('');
+    setAudioBase64('');
+    setReplyEdited(false);
+    setCustomReplyText('');
+    setAutoFixBadge('');
+    setAuditError('');
+    setFieldErrors({});
+    setIsSampleReceipt(false);
+    setReceiptClientName(clientName || '');
+    setSelectedClientName(clientName || '');
+    recordedQuoteRef.current = '';
+    receiptSyncSigRef.current = '';
+    setPresetKey('');
+    setAuditModeBadge('New requirement');
+    setScopeExpanded(true);
+    setLeftMode('edit');
+    setMobilePane('chat');
+    setRightFace('invoice');
+    setClientPreviewOpen(false);
+  };
+
   const handleAddClient = (name, note) => {
-    const { registry, client, added } = addClient(clientRegistry, name, note);
-    if (!client) return;
+    const { registry, client, added, error } = addClient(clientRegistry, name, note);
+    if (!client) {
+      showToast(
+        error === 'generic'
+          ? 'Use the client\u2019s real name, not \u201cClient\u201d — receipts save under this name'
+          : error === 'full'
+          ? 'Client list is full on this device (50 clients)'
+          : 'Client name is empty — enter the client name first'
+      );
+      return;
+    }
     setClientRegistry(registry);
     saveClientRegistry(registry);
-    setForm((f) => ({ ...f, clientName: client.name }));
-    showToast(added ? `Client added: ${client.name}` : `${client.name} is already in your clients`);
+    setSelectedClientName(client.name);
+    if (isSampleReceipt) {
+      // Adding a real client discards the sample workspace.
+      startFreshWorkspace(client.name);
+      showToast(`Client added: ${client.name} — fresh workspace, sample cleared`);
+    } else if (workspaceEmpty) {
+      setForm((f) => ({ ...f, clientName: client.name }));
+      setReceiptClientName(client.name);
+      showToast(added ? `Client added: ${client.name}` : `${client.name} is already in your clients`);
+    } else {
+      // Isolation: existing receipt keeps its original client.
+      showToast(
+        `${added ? `Client added: ${client.name}` : `${client.name} selected`} — receipt #${form.quoteNo} still belongs to ${receiptClientName || form.clientName}. Tap New requirement for ${client.name}.`
+      );
+    }
   };
 
   const handleSelectClient = (client) => {
-    setForm((f) => ({ ...f, clientName: client.name }));
+    setSelectedClientName(client.name);
+    if (isSampleReceipt) {
+      startFreshWorkspace(client.name);
+      showToast(`Fresh workspace for ${client.name} — sample cleared`);
+      return;
+    }
+    if (workspaceEmpty) {
+      setForm((f) => ({ ...f, clientName: client.name }));
+      setReceiptClientName(client.name);
+    }
+    // Otherwise only the selection changes; the receipt on screen keeps
+    // its original client and an empty state shows for this client.
   };
 
-  // Select client -> fresh requirement in workspace; audit receipt is
-  // recorded under this client via recordScopeMemory.
   const handleNewRequirement = (client) => {
-    setForm((f) => ({
-      ...f,
-      clientName: client.name,
-      projectTitle: `${client.name} project`,
-      clientChat: '',
-      freelancerName: profile.displayName || f.freelancerName,
-      hourlyRate: profile.hourlyRate || f.hourlyRate,
-    }));
-    setItems([]);
-    setAuditModeBadge('New requirement');
-    setAuditError('');
-    setReplyEdited(false);
-    setMobilePane('chat');
-    setLeftMode('edit');
-    showToast(`New requirement for ${client.name} — paste their ask, then run audit`);
+    startFreshWorkspace(client.name);
+    showToast(`New requirement for ${client.name} — add agreed scope + their ask, then run audit`);
     document.getElementById('workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
@@ -1156,13 +1697,31 @@ export default function App() {
     scopeMemoryRef.current = nextMemory;
     setScopeMemory(nextMemory);
     saveMemory(nextMemory);
+    setHistory((prev) => {
+      const next = prev.filter((h) => !sameClient(h.clientName, client.name));
+      try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+    if (
+      sameClient(selectedClientName, client.name) ||
+      sameClient(receiptClientName, client.name) ||
+      sameClient(form.clientName, client.name)
+    ) {
+      // Deleted client was on screen: clear the workspace completely.
+      startFreshWorkspace('');
+      setAuditModeBadge('New requirement');
+    }
     showToast(`Deleted ${client.name} and their receipts from this device`);
   };
 
   return (
     <div className="min-h-screen flex flex-col">
       {/* Minimal Editorial Header */}
-      <header className="sticky top-0 z-30 bg-[#F7F6F2]/92 backdrop-blur-md border-b border-[#E5E3DC] no-print">
+      <header className="relative lg:sticky lg:top-0 z-30 bg-[#F7F6F2]/92 backdrop-blur-md border-b border-[#E5E3DC] no-print">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-3">
             <div className="w-7 h-7 rounded-lg bg-[#111315] text-[#F7F6F2] flex items-center justify-center font-serif-display text-lg leading-none">
@@ -1170,13 +1729,13 @@ export default function App() {
             </div>
             <div className="flex items-baseline gap-2">
               <span className="font-bold tracking-tight text-sm text-[#111315]">ScopeShield</span>
-              <span className="hidden sm:inline text-xs text-[#5C636E]">
+              <span className="hidden lg:inline text-xs text-[#3F4650]">
                 Price extra work. Get client approval.
               </span>
             </div>
           </div>
 
-          <div className="hidden md:block relative" ref={sampleMenuRef}>
+          <div className="relative" ref={sampleMenuRef}>
             <button
               type="button"
               aria-haspopup="menu"
@@ -1192,7 +1751,7 @@ export default function App() {
                 <button
                   key={p.key}
                   role="menuitem"
-                  onClick={() => { setSampleMenuOpen(false); handleLoadPreset(p.key); }}
+                  onClick={() => { setSampleMenuOpen(false); requestLoadPreset(p.key); }}
                   className={`block w-full text-left px-3 py-2 rounded-lg text-xs font-semibold transition ${
                     presetKey === p.key ? 'bg-[#111315] text-white' : 'text-[#3F4650] hover:bg-[#F7F6F2]'
                   }`}
@@ -1230,55 +1789,28 @@ export default function App() {
             >
               History
               {history.length > 0 && (
-                <span className="ml-1 font-mono text-[10px] text-[#0F766E]">{history.length}</span>
+                <span className="ml-1.5 rounded-full bg-[#EFEDE6] px-1.5 py-0.5 font-mono text-[11px] font-bold text-[#0F766E]">
+                  {history.length}
+                </span>
               )}
             </button>
           </div>
         </div>
 
-        <div className="lg:hidden border-t border-[#E5E3DC] px-4 py-2 space-y-2 bg-white/75">
-          <div ref={mobileSampleMenuRef}>
-            <button
-              type="button"
-              aria-haspopup="menu"
-              aria-expanded={mobileSampleMenuOpen}
-              onClick={() => setMobileSampleMenuOpen((open) => !open)}
-              className="min-h-[44px] cursor-pointer text-xs font-semibold text-[#111315] py-1"
-            >
-              Try a sample
-            </button>
-            {mobileSampleMenuOpen && (
-            <div role="menu" className="flex items-center gap-1 overflow-x-auto pt-1">
-              {Object.values(PRESETS).map((p) => (
-                <button
-                  key={p.key}
-                  role="menuitem"
-                  onClick={() => { setMobileSampleMenuOpen(false); handleLoadPreset(p.key); }}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 transition ${
-                    presetKey === p.key
-                      ? 'bg-[#111315] text-white'
-                      : 'bg-white border border-[#E5E3DC] text-[#5C636E]'
-                  }`}
-                >
-                  Sample: {p.label === 'Freelance Dev' ? 'Developer' : p.label}
-                </button>
-              ))}
-            </div>
-            )}
-          </div>
+        <div className="lg:hidden border-t border-[#E5E3DC] px-3 py-2 bg-white/75">
           <div className="inline-flex w-full bg-[#EFEDE6] rounded-lg p-0.5 text-xs font-semibold">
             <button
               onClick={() => setMobilePane('chat')}
-              className={`flex-1 py-1.5 rounded-md transition ${
-                mobilePane === 'chat' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+              className={`flex-1 min-h-[44px] py-1.5 rounded-md transition ${
+                mobilePane === 'chat' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#3F4650]'
               }`}
             >
               1. Client ask
             </button>
             <button
               onClick={() => setMobilePane('invoice')}
-              className={`flex-1 py-1.5 rounded-md transition ${
-                mobilePane === 'invoice' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+              className={`flex-1 min-h-[44px] py-1.5 rounded-md transition ${
+                mobilePane === 'invoice' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#3F4650]'
               }`}
             >
               2. Receipt
@@ -1287,12 +1819,43 @@ export default function App() {
         </div>
       </header>
 
-      {!profileSetUp && <LandingHero onTryChat={() => setChatOpen(true)} />}
+      {pendingSampleKey && (
+        <div
+          role="alert"
+          className="max-w-6xl w-full mx-auto px-3 sm:px-6 pt-4 no-print"
+        >
+          <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center gap-3">
+            <p className="flex-1 text-sm font-semibold text-amber-900">
+              Load the {PRESETS[pendingSampleKey]?.label} sample? It replaces the workspace on
+              screen. Your saved workspace is kept and returns on reload; the sample is never
+              saved to your totals.
+            </p>
+            <div className="flex gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleLoadPreset(pendingSampleKey)}
+                className="min-h-[44px] px-4 rounded-xl bg-[#111315] text-white text-xs font-bold cursor-pointer"
+              >
+                Load sample
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingSampleKey('')}
+                className="min-h-[44px] px-4 rounded-xl bg-white border border-[#D8D5CC] text-xs font-bold cursor-pointer"
+              >
+                Keep my work
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {!profileSetUp && <LandingHero onTryChat={() => setChatOpen(true)} onTrySample={() => requestLoadPreset('video')} />}
       <ClientDashboard
         profile={profile}
         priceBook={priceBook}
         clients={dashboardClients}
-        selectedClientName={form.clientName}
+        selectedClientName={selectedClientName}
+        workspaceClientName={receiptClientName}
         profileSetUp={profileSetUp}
         onOpenProfile={() => setSettingsOpen(true)}
         onAddClient={handleAddClient}
@@ -1303,7 +1866,7 @@ export default function App() {
       />
 
       {/* Main Split-Screen Workspace */}
-      <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 scroll-mt-20 overflow-x-clip">
+      <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 pt-5 pb-safe-chat scroll-mt-24 overflow-x-clip">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT PANE: Interactive Redline Client Chat (5 cols) */}
           <section
@@ -1314,15 +1877,18 @@ export default function App() {
             {/* Compact Agreed Scope Strip */}
             <div className="rounded-xl bg-white border border-[#E5E3DC] p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#5C636E]">
-                    Agreed Scope &amp; Rate
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#3F4650]">
+                    Agreed scope (covered — free) &amp; rate
                   </div>
-                  <div className="text-sm font-bold text-[#111315] mt-0.5">{form.projectTitle}</div>
+                  <div className="text-sm font-bold text-[#111315] mt-0.5 break-words">
+                    {form.projectTitle || 'New requirement'}
+                    {form.clientName ? ` · ${form.clientName}` : ''}
+                  </div>
                 </div>
                 <button
                   onClick={() => setScopeExpanded((v) => !v)}
-                  className="text-xs font-semibold text-[#0F766E] hover:underline shrink-0"
+                  className="min-h-[44px] px-2 text-xs font-bold text-[#0F766E] hover:underline shrink-0"
                 >
                   {scopeExpanded ? 'Done' : 'Edit scope'}
                 </button>
@@ -1330,8 +1896,14 @@ export default function App() {
 
               {!scopeExpanded ? (
                 <>
-                  <p className="text-xs text-[#5C636E] leading-relaxed">{form.originalScope}</p>
-                  <div className="pt-1 flex items-center gap-4 text-xs font-mono text-[#111315]">
+                  <p className="text-[13px] text-[#3F4650] leading-relaxed break-words">
+                    {form.originalScope ||
+                      'No agreed scope yet — tap Edit scope and add what the deal already covers.'}
+                  </p>
+                  <p className="text-xs font-semibold text-[#065F46]">
+                    Covered by the deal — priced free in the audit.
+                  </p>
+                  <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-[#111315]">
                     <span>
                       Deal: <strong>{formatCurrency(form.originalDeal, form.currency)}</strong>
                     </span>
@@ -1342,74 +1914,88 @@ export default function App() {
                 </>
               ) : (
                 <div className="space-y-2.5 pt-1">
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-[11px] font-semibold text-[#5C636E] mb-1">
-                        Project Title
+                      <label htmlFor="ws-project" className="block text-[11px] font-bold text-[#3F4650] mb-1">
+                        Project title
                       </label>
                       <input
+                        id="ws-project"
                         value={form.projectTitle}
                         onChange={(e) => setForm((f) => ({ ...f, projectTitle: e.target.value }))}
-                        className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs"
+                        placeholder="e.g. Instagram Reels Retainer"
+                        className="w-full min-h-[44px] rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-sm"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-semibold text-[#5C636E] mb-1">
-                        Client Name
+                      <label htmlFor="ws-client" className="block text-[11px] font-bold text-[#3F4650] mb-1">
+                        Client name
                       </label>
                       <input
+                        id="ws-client"
                         value={form.clientName}
-                        onChange={(e) => setForm((f) => ({ ...f, clientName: e.target.value }))}
-                        className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs"
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setForm((f) => ({ ...f, clientName: value }));
+                          setReceiptClientName(value);
+                          setSelectedClientName(value);
+                        }}
+                        placeholder="e.g. Priya Sharma"
+                        className="w-full min-h-[44px] rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-sm"
                       />
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-[11px] font-semibold text-[#5C636E] mb-1">
-                        Original Deal
+                      <label htmlFor="ws-deal" className="block text-[11px] font-bold text-[#3F4650] mb-1">
+                        Original deal ({form.currency === 'USD' ? '$' : '\u20B9'})
                       </label>
-                      <input
-                        type="number"
-                        min="0"
+                      <MoneyInput
+                        id="ws-deal"
                         value={form.originalDeal}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            originalDeal: Math.max(0, Number(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs font-mono"
+                        onChange={handleMoneyField('originalDeal', 'Original deal', 100000000)}
+                        invalid={fieldErrors.originalDeal}
+                        className="w-full min-h-[44px] rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-sm font-mono"
                       />
+                      {fieldErrors.originalDeal && (
+                        <p role="alert" className="mt-1 text-[11px] font-semibold text-rose-700">
+                          {fieldErrors.originalDeal}
+                        </p>
+                      )}
                     </div>
                     <div>
-                      <label className="block text-[11px] font-semibold text-[#5C636E] mb-1">
-                        Hourly Rate
+                      <label htmlFor="ws-rate" className="block text-[11px] font-bold text-[#3F4650] mb-1">
+                        Hourly rate ({form.currency === 'USD' ? '$' : '\u20B9'}/hr)
                       </label>
-                      <input
-                        type="number"
-                        min="0"
+                      <MoneyInput
+                        id="ws-rate"
                         value={form.hourlyRate}
-                        onChange={(e) =>
-                          setForm((f) => ({
-                            ...f,
-                            hourlyRate: Math.max(0, Number(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-xs font-mono"
+                        onChange={handleMoneyField('hourlyRate', 'Hourly rate', 100000)}
+                        invalid={fieldErrors.hourlyRate}
+                        className="w-full min-h-[44px] rounded-lg border border-[#E5E3DC] px-2.5 py-1.5 text-sm font-mono"
                       />
+                      {fieldErrors.hourlyRate && (
+                        <p role="alert" className="mt-1 text-[11px] font-semibold text-rose-700">
+                          {fieldErrors.hourlyRate}
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-[#5C636E] mb-1">
-                      Agreed Scope
+                    <label htmlFor="ws-scope" className="block text-[11px] font-bold text-[#3F4650] mb-1">
+                      Agreed scope — already covered by the deal (free)
                     </label>
                     <textarea
+                      id="ws-scope"
                       rows={3}
                       value={form.originalScope}
                       onChange={(e) => setForm((f) => ({ ...f, originalScope: e.target.value }))}
-                      className="w-full rounded-lg border border-[#E5E3DC] p-2.5 text-xs leading-relaxed"
+                      placeholder="e.g. 2 reels, 1 revision round, captions included. Anything listed here is priced free."
+                      className="w-full rounded-lg border border-[#E5E3DC] p-2.5 text-sm leading-relaxed"
                     />
+                    <p className="mt-1 text-[11px] font-semibold text-[#065F46]">
+                      Requests matching this agreed scope are marked covered and charged ₹0.
+                    </p>
                   </div>
                 </div>
               )}
@@ -1420,9 +2006,24 @@ export default function App() {
               <div className="px-4 py-3 border-b border-[#E5E3DC] flex items-center justify-between gap-2 bg-[#FAF9F6]">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-[#111315]">{form.clientName}</span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#EFEDE6] text-[#5C636E]">
-                      {auditModeBadge}
+                    <span className="text-sm font-bold text-[#111315] break-words">
+                      {form.clientName || 'No client yet'}
+                    </span>
+                    <span
+                      title={
+                        /live/i.test(auditModeBadge)
+                          ? `AI audit completed (${auditModeBadge}) — prices use your rate and price book`
+                          : isSampleReceipt
+                          ? 'Sample data — not saved to your totals'
+                          : auditModeBadge
+                      }
+                      className="text-[11px] font-mono font-semibold px-2 py-1 rounded bg-[#EFEDE6] text-[#3F4650]"
+                    >
+                      {isSampleReceipt
+                        ? 'Sample'
+                        : /live/i.test(auditModeBadge)
+                        ? 'AI audit'
+                        : auditModeBadge}
                     </span>
                   </div>
                   <div className="text-[11px] text-[#5C636E]">
@@ -1432,16 +2033,16 @@ export default function App() {
                 <div className="inline-flex bg-[#EFEDE6] rounded-lg p-0.5 text-[11px] font-semibold shrink-0">
                   <button
                     onClick={() => setLeftMode('redline')}
-                    className={`px-2.5 py-1 rounded-md transition ${
-                      leftMode === 'redline' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+                    className={`min-h-[44px] px-2.5 py-1 rounded-md transition ${
+                      leftMode === 'redline' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#3F4650]'
                     }`}
                   >
                     Client ask
                   </button>
                   <button
                     onClick={() => setLeftMode('edit')}
-                    className={`px-2.5 py-1 rounded-md transition ${
-                      leftMode === 'edit' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#5C636E]'
+                    className={`min-h-[44px] px-2.5 py-1 rounded-md transition ${
+                      leftMode === 'edit' ? 'bg-white text-[#111315] shadow-sm' : 'text-[#3F4650]'
                     }`}
                   >
                     Paste / upload
@@ -1451,6 +2052,29 @@ export default function App() {
 
               {leftMode === 'redline' ? (
                 <div className="p-4 space-y-4">
+                  {items.length === 0 && !form.clientChat.trim() && (
+                    <div className="rounded-xl border border-dashed border-[#D8D5CC] bg-[#FAF9F6] p-4 text-center space-y-2">
+                      <p className="text-sm font-bold text-[#111315]">
+                        No requirement yet{form.clientName ? ` for ${form.clientName}` : ''}
+                      </p>
+                      <p className="text-xs text-[#3F4650]">
+                        Add the agreed scope above, paste the client ask, then run the audit.
+                        Extra work gets priced; covered work stays free.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setLeftMode('edit')}
+                        className="min-h-[44px] px-4 rounded-xl bg-[#111315] text-white text-xs font-bold cursor-pointer"
+                      >
+                        Paste client ask
+                      </button>
+                    </div>
+                  )}
+                  {auditError && (
+                    <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                      {auditError}
+                    </div>
+                  )}
                   <div className="rounded-2xl rounded-tl-sm bg-[#F7F6F2] border border-[#E5E3DC] p-4 text-[13.5px] leading-7 text-[#111315]">
                     {segments.map((seg, idx) => {
                       if (seg.type === 'text') {
@@ -1517,6 +2141,11 @@ export default function App() {
                         {formatCurrency(form.hourlyRate, form.currency)}/hr
                       </span>
                     </div>
+                    {(fieldErrors.hours || fieldErrors.itemPrice) && (
+                      <p role="alert" className="text-[11px] font-semibold text-rose-700">
+                        {fieldErrors.hours || fieldErrors.itemPrice}
+                      </p>
+                    )}
                     {items.map((item) => {
                       const isLinked = hoveredId === item.id;
                       const activePrice = getActivePrice(item);
@@ -1549,8 +2178,8 @@ export default function App() {
                                 <div className="text-xs font-semibold text-[#111315]">
                                   {item.title}
                                 </div>
-                                <div className="text-[11px] text-[#5C636E]">{item.reason}</div>
-                                <div className="text-[11px] font-mono text-[#0F766E]">
+                                <div className="text-xs text-[#3F4650] break-words">{item.reason}</div>
+                                <div className="text-xs font-mono font-semibold text-[#065F46]">
                                   {priceMathLabel(item, form.hourlyRate, form.currency)}
                                 </div>
                               </div>
@@ -1559,27 +2188,23 @@ export default function App() {
                             {item.category !== 'in_scope' ? (
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <>
-                                    <input
-                                      type="number"
-                                      step="0.5"
-                                      min="0"
+                                    <MoneyInput
+                                      key={`hrs-${item.id}`}
                                       value={item.estimated_hours}
                                       onChange={(e) => handleUpdateHours(item.id, e.target.value)}
-                                      className="w-12 rounded border border-[#E5E3DC] px-1.5 py-0.5 text-[11px] font-mono text-right"
-                                      title="Estimated hours"
+                                      ariaLabel={`Estimated hours for ${item.title}`}
+                                      className="w-14 min-h-[36px] rounded border border-[#E5E3DC] px-1.5 py-0.5 text-xs font-mono text-right"
                                     />
-                                    <span className="text-[10px] text-[#5C636E]">h</span>
+                                    <span className="text-[11px] font-semibold text-[#3F4650]">hrs</span>
                                   </>
-                                <input
-                                  type="number"
-                                  step="100"
-                                  min="0"
+                                <MoneyInput
+                                  key={`price-${item.id}`}
                                   value={activePrice}
                                   onChange={(e) =>
                                     handleUpdateActivePrice(item.id, e.target.value)
                                   }
-                                  className="w-16 rounded border border-[#E5E3DC] px-1.5 py-0.5 text-[11px] font-mono font-semibold text-[#0F766E] text-right"
-                                  title="Price (editing sets a flat fee)"
+                                  ariaLabel={`Price for ${item.title} (editing sets a flat fee)`}
+                                  className="w-20 min-h-[36px] rounded border border-[#E5E3DC] px-1.5 py-0.5 text-xs font-mono font-semibold text-[#065F46] text-right"
                                 />
                               </div>
                             ) : (
@@ -1598,7 +2223,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleToggleRecording}
-                      className={`rounded-lg border px-2.5 py-2 text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
+                      className={`min-h-[44px] rounded-lg border px-2.5 py-2 text-xs font-semibold transition flex items-center justify-center gap-1.5 ${
                         isRecording
                           ? 'bg-rose-600 border-rose-600 text-white'
                           : 'bg-[#FAF9F6] border-[#E5E3DC] text-[#111315] hover:border-[#111315]'
@@ -1614,7 +2239,7 @@ export default function App() {
                       )}
                     </button>
 
-                    <label className="cursor-pointer rounded-lg border border-[#0F766E]/30 bg-[#F0FDF4] hover:bg-[#DCFCE7] px-2.5 py-2 text-xs font-semibold text-[#0F766E] text-center transition">
+                    <label className="min-h-[44px] flex items-center justify-center cursor-pointer rounded-lg border border-[#0F766E]/30 bg-[#F0FDF4] hover:bg-[#DCFCE7] px-2.5 py-2 text-xs font-semibold text-[#065F46] text-center transition">
                       Voice Note
                       <input
                         type="file"
@@ -1624,7 +2249,7 @@ export default function App() {
                       />
                     </label>
 
-                    <label className="cursor-pointer rounded-lg border border-[#E5E3DC] bg-[#FAF9F6] hover:border-[#111315] px-2.5 py-2 text-xs font-semibold text-[#111315] text-center transition">
+                    <label className="min-h-[44px] flex items-center justify-center cursor-pointer rounded-lg border border-[#E5E3DC] bg-[#FAF9F6] hover:border-[#111315] px-2.5 py-2 text-xs font-semibold text-[#111315] text-center transition">
                       Screenshot
                       <input
                         type="file"
@@ -1701,16 +2326,34 @@ export default function App() {
                     </div>
                   )}
 
+                  {isAuditing && (
+                    <div className="rounded-xl border border-[#E5E3DC] bg-[#FAF9F6] p-3 space-y-2" aria-live="polite">
+                      <div className="skeleton-line h-3 w-3/4" />
+                      <div className="skeleton-line h-3 w-1/2" />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-[#3F4650]">
+                          {auditStage || 'Auditing\u2026'} Prices use your rate and price book.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleCancelAudit}
+                          className="min-h-[44px] px-3 rounded-lg bg-white border border-[#D8D5CC] text-xs font-bold cursor-pointer"
+                        >
+                          Cancel audit
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <button
                     type="button"
-                    disabled={isAuditing || !form.clientChat.trim()}
+                    disabled={isAuditing}
                     onClick={handleRunLiveAudit}
-                    className="w-full rounded-lg bg-[#111315] hover:bg-[#23272B] disabled:opacity-50 text-white text-xs font-semibold py-2.5 transition"
+                    className="w-full min-h-[48px] rounded-lg bg-[#111315] hover:bg-[#23272B] disabled:opacity-50 text-white text-sm font-bold py-2.5 transition cursor-pointer"
                   >
                     {isAuditing
-                      ? 'Auditing with AI...'
+                      ? auditStage || 'Auditing\u2026'
                       : !form.clientChat.trim()
-                      ? 'Paste client text to audit (voice/screenshot cannot be read here)'
+                      ? 'Run audit (paste client text first)'
                       : audioBase64 || screenshotBase64
                       ? 'Audit pasted text (attachment will not be read)'
                       : 'Run Scope Audit with AI'}
@@ -1730,61 +2373,143 @@ export default function App() {
               <div className="inline-flex bg-white border border-[#E5E3DC] rounded-lg p-0.5 text-xs font-semibold">
                 <button
                   onClick={() => setRightFace('invoice')}
-                  className={`px-3 py-1.5 rounded-md transition ${
+                  className={`min-h-[44px] px-3 py-1.5 rounded-md transition ${
                     rightFace === 'invoice'
                       ? 'bg-[#111315] text-white'
-                      : 'text-[#5C636E] hover:text-[#111315]'
+                      : 'text-[#3F4650] hover:text-[#111315]'
                   }`}
                 >
                   Paper Invoice
                 </button>
                 <button
                   onClick={() => setRightFace('reply')}
-                  className={`px-3 py-1.5 rounded-md transition ${
+                  className={`min-h-[44px] px-3 py-1.5 rounded-md transition ${
                     rightFace === 'reply'
                       ? 'bg-[#111315] text-white'
-                      : 'text-[#5C636E] hover:text-[#111315]'
+                      : 'text-[#3F4650] hover:text-[#111315]'
                   }`}
                 >
-                  Client Reply ({liveReplyAudit.score}/10)
+                  Client Reply{liveReplyAudit.score > 0 ? ` (${liveReplyAudit.score}/10)` : ''}
                 </button>
               </div>
 
-              {rightFace === 'invoice' && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <div className="inline-flex items-center gap-1 bg-white border border-[#E5E3DC] rounded-lg px-2 py-1">
-                    <span className="text-[#5C636E] font-medium">GST</span>
-                    {[...new Set([0, 5, 18, taxRate])].sort((a, b) => a - b).map((pct) => (
-                      <button
-                        key={pct}
-                        onClick={() => setTaxRate(pct)}
-                        className={`min-h-[44px] px-2.5 rounded font-mono text-[11px] transition cursor-pointer ${
-                          taxRate === pct ? 'bg-[#111315] text-white' : 'text-[#5C636E]'
-                        }`}
-                      >
-                        {pct}%
-                      </button>
-                    ))}
+              {rightFace === 'invoice' &&
+                (isUSD ? (
+                  <p className="text-xs font-semibold text-[#3F4650] max-w-sm">
+                    USD is approx (₹83 = $1), receipt only — GST and UPI QR apply to INR
+                    receipts. Switch to INR to collect an advance.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap items-start gap-2 text-xs">
+                    <div className="space-y-1">
+                      <div className="inline-flex flex-wrap items-center gap-1 bg-white border border-[#E5E3DC] rounded-lg px-2 py-1">
+                        <span className="text-[#3F4650] font-bold">GST % on added scope only</span>
+                        {[0, 5, 18].map((pct) => (
+                          <button
+                            key={pct}
+                            onClick={() => {
+                              setTaxRate(pct);
+                              setFieldErrors((f) => ({ ...f, taxRate: '' }));
+                            }}
+                            className={`min-h-[44px] px-2.5 rounded font-mono text-[11px] font-bold transition cursor-pointer ${
+                              effectiveTaxRate === pct ? 'bg-[#111315] text-white' : 'text-[#3F4650]'
+                            }`}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                        <MoneyInput
+                          value={taxRate}
+                          onChange={handleTaxRateInput}
+                          ariaLabel="Custom GST percent, 0 to 28, on added scope only"
+                          invalid={fieldErrors.taxRate}
+                          className="w-14 min-h-[44px] rounded border border-[#E5E3DC] px-1.5 text-xs font-mono text-right"
+                        />
+                        <span className="font-bold text-[#3F4650]">%</span>
+                      </div>
+                      {fieldErrors.taxRate && (
+                        <p role="alert" className="max-w-64 text-[11px] font-semibold text-rose-700">
+                          {fieldErrors.taxRate}
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="workspace-upi" className="block text-[11px] font-bold text-[#3F4650]">
+                        UPI ID for advance QR
+                      </label>
+                      <input
+                        id="workspace-upi"
+                        value={paymentInfo}
+                        onChange={(e) => setPaymentInfo(e.target.value)}
+                        placeholder="yourname@okhdfcbank"
+                        aria-invalid={Boolean(paymentInfoError)}
+                        aria-describedby={paymentInfoError ? 'workspace-upi-error' : undefined}
+                        className={`w-44 sm:w-52 min-h-[44px] bg-white border rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none ${paymentInfoError ? 'border-rose-500 focus:border-rose-600' : 'border-[#E5E3DC] focus:border-[#111315]'}`}
+                      />
+                      {paymentInfoError && (
+                        <p id="workspace-upi-error" role="alert" className="max-w-52 text-[11px] font-semibold text-rose-700">
+                          {paymentInfoError}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <input
-                      value={paymentInfo}
-                      onChange={(e) => setPaymentInfo(e.target.value)}
-                      placeholder="Your UPI ID (for QR)"
-                      aria-invalid={Boolean(paymentInfoError)}
-                      aria-describedby={paymentInfoError ? 'workspace-upi-error' : undefined}
-                      className={`w-36 sm:w-44 min-h-[44px] bg-white border rounded-lg px-2.5 py-1.5 text-xs font-mono focus:outline-none ${paymentInfoError ? 'border-rose-500 focus:border-rose-600' : 'border-[#E5E3DC] focus:border-[#111315]'}`}
-                    />
-                    {paymentInfoError && (
-                      <p id="workspace-upi-error" role="alert" className="max-w-44 text-[11px] font-medium text-rose-700">
-                        {paymentInfoError}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
+                ))}
             </div>
 
+            {rightFace === 'invoice' && viewingOtherClient ? (
+              <div className="rounded-2xl bg-white border border-[#E5E3DC] p-6 text-center space-y-3 no-print">
+                <p className="text-base font-bold text-[#111315]">
+                  No receipt yet for {selectedClientName}
+                </p>
+                <p className="text-sm text-[#3F4650] max-w-md mx-auto">
+                  The current receipt #{form.quoteNo} still belongs to {receiptClientName} and
+                  was not moved. Start a fresh requirement for {selectedClientName}, or select{' '}
+                  {receiptClientName} to see that receipt again.
+                </p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleNewRequirement({ name: selectedClientName })
+                    }
+                    className="min-h-[48px] px-5 rounded-xl bg-[#111315] text-white text-sm font-bold cursor-pointer"
+                  >
+                    New requirement for {selectedClientName}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedClientName(receiptClientName)}
+                    className="min-h-[48px] px-5 rounded-xl bg-white border border-[#D8D5CC] text-sm font-bold cursor-pointer"
+                  >
+                    Back to {receiptClientName} receipt
+                  </button>
+                </div>
+              </div>
+            ) : rightFace === 'invoice' && workspaceEmpty ? (
+              <div className="rounded-2xl bg-white border border-dashed border-[#D8D5CC] p-6 text-center space-y-3 no-print">
+                <p className="text-base font-bold text-[#111315]">
+                  {form.clientName
+                    ? `No receipt yet for ${form.clientName}`
+                    : 'No receipt yet'}
+                </p>
+                <p className="text-sm text-[#3F4650] max-w-md mx-auto">
+                  Add the client, agreed scope (covered — free) and their new ask, then run the
+                  audit. The priced receipt, advance and approval link appear here. Or tap Try a
+                  sample to see one first.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobilePane('chat');
+                    setLeftMode('edit');
+                    setScopeExpanded(true);
+                  }}
+                  className="min-h-[48px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold cursor-pointer"
+                >
+                  Start the requirement
+                </button>
+              </div>
+            ) : (
             <div className="stage-3d">
               {rightFace === 'invoice' ? (
                 <div
@@ -1818,7 +2543,7 @@ export default function App() {
                   </div>
 
                   <div className="overflow-x-auto -mx-2 px-2">
-                    <table className="w-full min-w-[520px] text-left border-collapse">
+                    <table className="w-full min-w-[440px] text-left border-collapse">
                       <thead>
                         <tr className="bg-[#111315] text-[#F7F6F2] text-[11px] uppercase tracking-wider">
                           <th className="py-2.5 px-3 rounded-l-lg font-semibold">Deliverable</th>
@@ -1834,8 +2559,11 @@ export default function App() {
                             <div className="font-semibold text-[#111315]">
                               Original Agreed Scope
                             </div>
-                            <div className="text-xs text-[#5C636E] line-clamp-1">
+                            <div className="text-[13px] text-[#3F4650] break-words">
                               {form.originalScope}
+                            </div>
+                            <div className="text-xs font-semibold text-[#065F46]">
+                              Agreed scope — covered, free
                             </div>
                           </td>
                           <td className="py-3 px-3 text-right font-mono text-xs text-[#5C636E]">
@@ -1860,11 +2588,13 @@ export default function App() {
                             >
                               <td className="py-3 px-3">
                                 <div className="font-semibold text-[#111315]">+ {item.title}</div>
-                                <div className="text-[11px] text-[#5C636E] italic">
-                                  From chat: &ldquo;{item.client_quote}&rdquo;
-                                </div>
+                                {item.client_quote && (
+                                  <div className="text-xs text-[#3F4650] break-words">
+                                    From chat: &ldquo;{item.client_quote}&rdquo;
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono text-xs text-[#3F4650]">
+                              <td className="py-3 px-3 text-right font-mono text-[13px] font-medium text-[#111315] break-words">
                                 {priceMathLabel(item, form.hourlyRate, form.currency)}
                               </td>
                               <td className="py-3 px-3 text-right font-mono font-bold text-[#0F766E]">
@@ -1880,8 +2610,8 @@ export default function App() {
                               colSpan={3}
                               className="py-5 text-center text-xs text-[#5C636E]"
                             >
-                              Click any highlighted phrase in the client chat on the left to add it
-                              here.
+                              No extra work priced yet — run an audit, or click a highlighted
+                              phrase in the client ask to add it here.
                             </td>
                           </tr>
                         )}
@@ -1898,24 +2628,39 @@ export default function App() {
                           className="w-16 h-16 rounded-lg border border-[#E5E3DC] p-0.5"
                         />
                       )}
-                      <div className="text-xs text-[#5C636E] space-y-1">
-                        {validPaymentInfo ? (
-                          <div className="font-mono text-[#111315] font-semibold">
-                            UPI: {validPaymentInfo}
-                            <span className="block font-sans font-medium text-[#5C636E]">
-                              QR pre-filled with advance {formatCurrency(advanceAmount, form.currency)}
+                      <div className="text-xs text-[#3F4650] space-y-1 min-w-0">
+                        {isUSD ? (
+                          <p className="font-semibold">
+                            USD approx receipt only — no UPI QR. Switch to INR to collect the
+                            advance.
+                          </p>
+                        ) : validPaymentInfo ? (
+                          <div className="text-[#111315]">
+                            <span className="block font-bold">UPI ID for advance payment:</span>
+                            <span className="block font-mono font-semibold break-all">
+                              {validPaymentInfo}
+                            </span>
+                            <span className="block font-medium text-[#3F4650]">
+                              {qrUrl
+                                ? `QR pre-filled with advance due ${formatCurrency(advanceAmount, form.currency)}`
+                                : extras.length === 0 || extraTotal <= 0
+                                ? 'No advance QR yet — no extra work priced.'
+                                : 'Advance already covered — no QR needed.'}
                             </span>
                           </div>
                         ) : paymentInfoError ? (
-                          <p className="font-medium text-rose-700">
+                          <p className="font-semibold text-rose-700">
                             UPI ID is not valid yet — no payment QR is shown.
                           </p>
                         ) : (
-                          form.currency === 'INR' && (
-                            <p>Add your UPI ID above to show a payment QR here.</p>
-                          )
+                          <p>Add your UPI ID above to show an advance payment QR here.</p>
                         )}
                         <p>In-scope revisions remain included at zero charge.</p>
+                        {isSampleReceipt && (
+                          <p className="font-bold text-amber-800">
+                            Sample receipt — not saved to your totals.
+                          </p>
+                        )}
                       </div>
                     </div>
 
@@ -1935,25 +2680,68 @@ export default function App() {
                           {addedScopeEquation(extras, form.currency)}
                         </div>
                       )}
-                      {taxRate > 0 && (
-                        <div className="flex justify-between text-[#5C636E]">
-                          <span>{taxLabel(taxRate, extraTotal, taxAmt, form.currency)}</span>
-                          <span className="font-mono">{formatCurrency(taxAmt, form.currency)}</span>
+                      {effectiveTaxRate > 0 && (
+                        <div className="flex justify-between gap-2 text-[#3F4650]">
+                          <span>
+                            GST {effectiveTaxRate}% on added scope only (
+                            {formatCurrency(extraTotal, form.currency)})
+                          </span>
+                          <span className="font-mono shrink-0">
+                            {formatCurrency(taxAmt, form.currency)}
+                          </span>
                         </div>
                       )}
                       <div className="pt-2 border-t border-[#E5E3DC] flex justify-between text-base font-bold text-[#111315]">
                         <span>Updated Total</span>
                         <span className="font-mono">{grandFormatted}</span>
                       </div>
-                      <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-2.5 py-2 space-y-0.5">
-                        <div className="flex justify-between font-bold text-[#065F46]">
-                          <span>Advance to start ({advancePct}%)</span>
-                          <span className="font-mono">{formatCurrency(advanceAmount, form.currency)}</span>
+                      {extras.length > 0 && extraTotal > 0 ? (
+                        <div className="rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] px-2.5 py-2 space-y-1.5">
+                          <div className="flex justify-between gap-2 font-bold text-[#065F46]">
+                            <span>Advance due to start extra work</span>
+                            <span className="font-mono shrink-0">
+                              {formatCurrency(advanceAmount, form.currency)}
+                            </span>
+                          </div>
+                          <div className="text-xs font-medium text-[#065F46]">
+                            {advancePct}% of updated total {grandFormatted} ={' '}
+                            {formatCurrency(advanceGross, form.currency)}
+                            {Number(alreadyPaid) > 0
+                              ? `, minus already paid ${formatCurrency(alreadyPaid, form.currency)} = ${formatCurrency(advanceAmount, form.currency)} due`
+                              : ''}
+                            {isUSD ? ' (approx, no UPI QR in USD)' : ''}
+                          </div>
+                          {Number(alreadyPaid) > 0 && (
+                            <p className="hidden print:block text-xs font-semibold text-[#065F46]">
+                              Already paid: {formatCurrency(alreadyPaid, form.currency)}
+                            </p>
+                          )}
+                          <div className="no-print">
+                            <label
+                              htmlFor="already-paid"
+                              className="block text-[11px] font-bold text-[#065F46] mb-1"
+                            >
+                              Already paid by client ({form.currency === 'USD' ? '$' : '₹'})
+                            </label>
+                            <MoneyInput
+                              id="already-paid"
+                              value={alreadyPaid}
+                              onChange={handleMoneyField('alreadyPaid', 'Already paid', 100000000)}
+                              invalid={fieldErrors.alreadyPaid}
+                              className="w-full min-h-[44px] rounded-lg border border-[#BBF7D0] bg-white px-2.5 py-1.5 text-sm font-mono"
+                            />
+                            {fieldErrors.alreadyPaid && (
+                              <p role="alert" className="mt-1 text-[11px] font-semibold text-rose-700">
+                                {fieldErrors.alreadyPaid}
+                              </p>
+                            )}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#047857]">
-                          {advanceLabel(grandTotal, advancePct, form.currency)}
-                        </div>
-                      </div>
+                      ) : (
+                        <p className="text-xs font-medium text-[#3F4650]">
+                          No advance due — no extra work priced on this receipt yet.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -2002,9 +2790,9 @@ export default function App() {
                             : 'text-amber-900 border-amber-200'
                         }`}
                       >
-                        {liveReplyAudit.score}/10
+                        {liveReplyAudit.score > 0 ? `${liveReplyAudit.score}/10` : '—'}
                       </div>
-                      {liveReplyAudit.score < 9.5 && (
+                      {displayedReply.trim() && liveReplyAudit.score < 9.5 && (
                         <button
                           type="button"
                           disabled={isAutoFixing}
@@ -2023,7 +2811,7 @@ export default function App() {
 
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="font-serif-display text-2xl text-[#111315]">
-                      Reply to {form.clientName}
+                      Reply to {form.clientName || 'client'}
                     </h2>
                     <div className="inline-flex bg-[#EFEDE6] rounded-lg p-0.5 text-xs font-semibold">
                       {['friendly', 'firm', 'agency'].map((t) => (
@@ -2034,8 +2822,8 @@ export default function App() {
                             setReplyEdited(false);
                             setAutoFixBadge('');
                           }}
-                          className={`px-2.5 py-1 rounded-md capitalize transition ${
-                            tone === t ? 'bg-[#111315] text-white' : 'text-[#5C636E]'
+                          className={`min-h-[44px] px-2.5 py-1 rounded-md capitalize transition ${
+                            tone === t ? 'bg-[#111315] text-white' : 'text-[#3F4650]'
                           }`}
                         >
                           {t}
@@ -2058,7 +2846,7 @@ export default function App() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       onClick={handleCopyReply}
-                      className="rounded-xl bg-[#111315] hover:bg-[#23272B] text-white font-semibold text-sm py-3.5 transition"
+                      className="min-h-[48px] rounded-xl bg-[#111315] hover:bg-[#23272B] text-white font-semibold text-sm py-3.5 transition cursor-pointer"
                     >
                       Copy Message
                     </button>
@@ -2066,7 +2854,7 @@ export default function App() {
                       href={`https://wa.me/?text=${encodeURIComponent(displayedReply)}`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white font-semibold text-sm py-3.5 text-center transition"
+                      className="min-h-[48px] flex items-center justify-center rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white font-semibold text-sm py-3.5 text-center transition cursor-pointer"
                     >
                       Open in WhatsApp
                     </a>
@@ -2074,10 +2862,11 @@ export default function App() {
                 </div>
               )}
             </div>
+            )}
 
-            {rightFace === 'invoice' && (
+            {rightFace === 'invoice' && showReceipt && (
               <>
-              <p className="text-xs text-[#5C636E] no-print">
+              <p className="text-xs text-[#3F4650] no-print">
                 Client approval page is what your client sees from the approval link — they sign
                 there, you get the confirmation text back.
               </p>
@@ -2102,12 +2891,25 @@ export default function App() {
                     </li>
                   ))}
                 </ol>
-                <p className="text-[11px] text-[#5C636E]">
-                  Advance {formatCurrency(advanceAmount, form.currency)} ({advanceLabel(grandTotal, advancePct, form.currency)}).
-                  Manual confirmation — ScopeShield doesn't verify UPI payments yet.
+                <p className="text-xs text-[#3F4650]">
+                  {extras.length > 0 && extraTotal > 0 ? (
+                    <>
+                      Advance due {formatCurrency(advanceAmount, form.currency)} — {advancePct}%
+                      of updated total {grandFormatted} ={' '}
+                      {formatCurrency(advanceGross, form.currency)}
+                      {Number(alreadyPaid) > 0
+                        ? `, minus already paid ${formatCurrency(alreadyPaid, form.currency)}`
+                        : ''}
+                      .{isUSD ? ' USD approx — collect via INR/UPI.' : ''} Manual confirmation —
+                      ScopeShield doesn&apos;t verify UPI payments yet.
+                    </>
+                  ) : (
+                    'No advance gate yet — price extra work first, then the client approves and pays the advance.'
+                  )}
+                  {isSampleReceipt ? ' Sample: gate moves here only, nothing is saved.' : ''}
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {gateEntry.status === 'awaiting_approval' && (
+                  {extras.length > 0 && gateEntry.status === 'awaiting_approval' && (
                     <button
                       onClick={() => updateGate('approved_advance_pending')}
                       className="min-h-[44px] rounded-xl bg-[#111315] hover:bg-[#23272B] text-white text-xs font-bold px-4 transition"
@@ -2115,7 +2917,7 @@ export default function App() {
                       Mark client approved
                     </button>
                   )}
-                  {gateEntry.status === 'approved_advance_pending' && (
+                  {extras.length > 0 && gateEntry.status === 'approved_advance_pending' && (
                     <button
                       onClick={() => updateGate('advance_confirmed')}
                       className="min-h-[44px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold px-4 transition"
@@ -2143,19 +2945,19 @@ export default function App() {
                 </button>
                 <button
                   onClick={handleCopyShareLink}
-                  className="rounded-xl bg-[#111315] hover:bg-[#23272B] text-white font-semibold text-xs py-3 px-4 transition"
+                  className="min-h-[48px] rounded-xl bg-[#111315] hover:bg-[#23272B] text-white font-semibold text-xs py-3 px-4 transition"
                 >
                   Copy Client Approval Link
                 </button>
                 <button
                   onClick={() => setClientPreviewOpen(true)}
-                  className="rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition"
+                  className="min-h-[48px] rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition cursor-pointer"
                 >
                   Client approval page (preview)
                 </button>
                 <button
                   onClick={handleReceiptImage}
-                  className="rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition"
+                  className="min-h-[48px] rounded-xl bg-white border border-[#E5E3DC] hover:border-[#111315] text-[#111315] font-semibold text-xs py-3 px-4 transition cursor-pointer"
                 >
                   Download receipt image
                 </button>
@@ -2199,19 +3001,19 @@ export default function App() {
         <section className="mt-6 rounded-2xl bg-white border border-[#E5E3DC] p-5 space-y-3 no-print" aria-label="Scope Memory">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 className="text-sm font-bold text-[#111315]">Scope Memory</h2>
-            <span className="text-[11px] font-mono px-2 py-1 rounded-md bg-[#F7F6F2] border border-[#E5E3DC] text-[#5C636E]">
+            <span className="text-[11px] font-mono px-2 py-1 rounded-md bg-[#F7F6F2] border border-[#E5E3DC] text-[#3F4650]">
               Saved on this device
             </span>
           </div>
-          <p className="text-xs text-[#5C636E]">
+          <p className="text-xs text-[#3F4650]">
             Historical archive, separate from the current receipt — these totals are never
             added to current added scope, total, or advance. Extra work priced is not cash
             received; cash counts only when you confirm an advance above.
           </p>
           {listClientSummaries(scopeMemory).length === 0 ? (
-            <p className="text-xs text-[#5C636E] py-4 text-center">
-              {auditModeBadge === 'Demo preset'
-                ? 'Demo preset is not saved yet — run an audit or confirm the advance and this sample client will be remembered here (labelled sample).'
+            <p className="text-xs text-[#3F4650] py-4 text-center">
+              {isSampleReceipt
+                ? 'You are viewing a sample — samples are never saved here or counted in totals. Add a real client and run an audit to start Scope Memory.'
                 : 'No clients yet — run an audit and it will be remembered here.'}
             </p>
           ) : (
@@ -2222,32 +3024,59 @@ export default function App() {
                     <h3 className="text-sm font-bold text-[#111315]">
                       {c.name}
                       {c.sampleAudits > 0 && (
-                        <span className="ml-2 text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#EFEDE6] text-[#5C636E]">
+                        <span className="ml-2 text-[11px] font-mono px-1.5 py-0.5 rounded bg-[#EFEDE6] text-[#3F4650]">
                           includes sample
                         </span>
                       )}
                     </h3>
                     <button
-                      onClick={() => {
-                        if (window.confirm(`Delete Scope Memory for ${c.name}? This only removes it from this device.`)) {
-                          const next = deleteClient(scopeMemoryRef.current, c.name);
-                          scopeMemoryRef.current = next;
-                          setScopeMemory(next);
-                          saveMemory(next);
-                          showToast(`Deleted Scope Memory for ${c.name}`);
-                        }
-                      }}
-                      className="min-h-[44px] text-[11px] font-bold text-rose-700 hover:underline shrink-0"
+                      type="button"
+                      aria-expanded={memoryDeleteKey === c.key}
+                      onClick={() =>
+                        setMemoryDeleteKey(memoryDeleteKey === c.key ? '' : c.key)
+                      }
+                      className="min-h-[44px] px-2 text-xs font-bold text-rose-700 hover:underline shrink-0 cursor-pointer"
                     >
                       Delete
                     </button>
                   </div>
+                  {memoryDeleteKey === c.key && (
+                    <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 space-y-2">
+                      <p className="text-xs font-semibold text-rose-900">
+                        Delete Scope Memory for {c.name}? This only removes it from this
+                        device and cannot be undone.
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = deleteClient(scopeMemoryRef.current, c.name);
+                            scopeMemoryRef.current = next;
+                            setScopeMemory(next);
+                            saveMemory(next);
+                            setMemoryDeleteKey('');
+                            showToast(`Deleted Scope Memory for ${c.name}`);
+                          }}
+                          className="min-h-[44px] px-3 rounded-lg bg-rose-700 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Yes, delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMemoryDeleteKey('')}
+                          className="min-h-[44px] px-3 rounded-lg bg-white border border-[#D8D5CC] text-xs font-bold cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <p className="text-xs text-[#3F4650]">
                     <strong>{c.extrasCount}</strong> extra asks priced ·{' '}
                     <strong className="text-[#0F766E]">{formatCurrency(c.extraWorkPriced, 'INR')}</strong>{' '}
                     extra work priced
                   </p>
-                  <p className="text-[11px] text-[#5C636E]">
+                  <p className="text-[11px] text-[#3F4650]">
                     {c.audits} audit{c.audits === 1 ? '' : 's'} · {c.advanceConfirmedAudits} advance
                     {c.advanceConfirmedAudits === 1 ? '' : 's'} confirmed
                   </p>
@@ -2256,11 +3085,11 @@ export default function App() {
                     {' '}· {formatCurrency(c.extraWorkPriced, 'INR')} priced so far (priced, not collected
                     unless advance confirmed).
                   </p>
-                  <p className="text-[11px] text-[#5C636E]">{clientPattern(c)}</p>
+                  <p className="text-[11px] text-[#3F4650]">{clientPattern(c)}</p>
                   {c.lastAsk && (
-                    <p className="text-[11px] text-[#5C636E] line-clamp-2">Last ask: {c.lastAsk}</p>
+                    <p className="text-[11px] text-[#3F4650] line-clamp-2">Last ask: {c.lastAsk}</p>
                   )}
-                  <p className="text-[11px] font-mono text-[#5C636E]">
+                  <p className="text-[11px] font-mono text-[#3F4650]">
                     Last: {new Date(c.lastDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
                   </p>
                 </article>
@@ -2271,7 +3100,7 @@ export default function App() {
       </main>
 
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 pointer-events-none no-print">
+        <div className="fixed toast-safe right-4 left-4 sm:left-auto z-50 pointer-events-none no-print">
           <div className="toast-in rounded-xl bg-[#111315] text-[#F7F6F2] text-xs font-medium px-4 py-2.5 shadow-xl border border-white/10 max-w-sm">
             {toast}
           </div>
@@ -2287,7 +3116,7 @@ export default function App() {
           clientName: form.clientName,
           quoteNo: form.quoteNo,
           projectTitle: form.projectTitle,
-          taxRate,
+          taxRate: effectiveTaxRate,
           pricingMode,
           scopeMemory,
           historyCount: history.length,
@@ -2300,11 +3129,17 @@ export default function App() {
           rate: form.hourlyRate,
           scope: form.originalScope,
           chat: form.clientChat,
-          isDemoPreset: auditModeBadge === 'Demo preset',
-          stateSource: auditModeBadge === 'Demo preset' ? 'demo_preset' : 'user_deal',
+          isDemoPreset: isSampleReceipt,
+          stateSource: isSampleReceipt ? 'demo_preset' : 'user_deal',
+          selectedClientName,
+          receiptClientName,
+          alreadyPaid: Number(alreadyPaid) || 0,
+          advanceGross,
+          advanceDue: advanceAmount,
           presetLabel: PRESETS[presetKey]?.label || '',
         }}
         onAuditSync={handleChatAuditSync}
+        onResetWorkspace={() => startFreshWorkspace(selectedClientName || '')}
         onUpiChange={setPaymentInfo}
         onSaveProfile={handleSaveProfileFromChat}
       />

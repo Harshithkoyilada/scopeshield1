@@ -15,7 +15,7 @@ function prefersReducedMotion() {
   );
 }
 
-export default function LandingHero({ onTryChat }) {
+export default function LandingHero({ onTryChat, onTrySample }) {
   const cardRef = useRef(null);
   const glareRef = useRef(null);
 
@@ -83,7 +83,7 @@ export default function LandingHero({ onTryChat }) {
             </button>
             <button
               type="button"
-              onClick={scrollToWorkspace}
+              onClick={onTrySample || scrollToWorkspace}
               className="min-h-[48px] px-2 text-[#0F766E] text-sm font-bold underline underline-offset-4 hover:text-[#115E59] transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30 rounded-lg"
             >
               See sample receipt
@@ -100,7 +100,7 @@ export default function LandingHero({ onTryChat }) {
               </li>
             ))}
           </ul>
-          <p className="mt-4 text-xs text-[#5C636E]">
+          <p className="mt-4 text-xs text-[#3F4650]">
             Free demo, no sign-up. Receipt math stays visible — nothing is sent to your client
             without your tap.
           </p>
@@ -120,10 +120,10 @@ export default function LandingHero({ onTryChat }) {
               aria-hidden="true"
             />
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-[#5C636E]">
+              <span className="text-xs font-bold uppercase tracking-wider text-[#3F4650]">
                 Receipt
               </span>
-              <span className="font-mono text-xs text-[#5C636E]">#SS-104</span>
+              <span className="font-mono text-xs font-semibold text-[#3F4650]">Sample</span>
             </div>
             <p className="mt-1 font-serif-display text-2xl text-[#111315]">Change order</p>
 
@@ -164,7 +164,7 @@ export default function LandingHero({ onTryChat }) {
               </span>
             </div>
           </div>
-          <p className="mt-4 text-center text-[11px] text-[#5C636E]">
+          <p className="mt-4 text-center text-xs text-[#3F4650]">
             Example receipt. Your numbers come from your deal and rate.
           </p>
         </div>

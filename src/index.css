@@ -265,3 +265,46 @@ table {
     max-width: 100% !important;
   }
 }
+
+/* Deep-fix visual: safe areas, anchor offset, loading skeleton */
+html {
+  scroll-padding-top: 5.5rem;
+}
+
+.pb-safe-chat {
+  padding-bottom: calc(7rem + env(safe-area-inset-bottom));
+}
+
+.toast-safe {
+  bottom: calc(6rem + env(safe-area-inset-bottom));
+}
+
+.key-action {
+  min-height: 44px;
+}
+
+.micro-label {
+  color: #3f4650;
+}
+
+@keyframes skeletonPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.skeleton-line {
+  border-radius: 6px;
+  background: #e5e3dc;
+  animation: skeletonPulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-line {
+    animation: none !important;
+  }
+}

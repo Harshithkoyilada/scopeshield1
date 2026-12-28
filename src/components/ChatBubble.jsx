@@ -4,8 +4,10 @@ import { encodeQuoteToUrl, buildUpiQrDataUrl } from '../utils/shareQuote';
 import {
   parseRequirement, parseBareAmount, parseUpiId, scopeHasDeliverable,
   mergeIntakeState, shouldAudit, guardReplyAgainstKnownFields, findFuzzyItem,
+  applyAgreedCoverageLocal, priceItemsWithPriceBook, buildManualReceiptItems,
+  isSameRequirement, signedTotals, receiptLineLabel, lineAmount, isDiscountItem,
 } from '../utils/intake';
-import { itemPrice, priceMathLabel, computeTotals, addedScopeEquation, taxLabel } from '../utils/pricing';
+import { itemPrice, computeTotals, addedScopeEquation } from '../utils/pricing';
 import { toSpokenText, spokenReceiptSummary } from '../utils/speech';
 import { advanceFor, advanceLabel } from '../utils/advance';
 import { profileHasRateOrUpi } from '../utils/profile';
@@ -103,7 +105,7 @@ async function postJson(path, body) {
   }
 }
 
-export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync, onUpiChange, onSaveProfile }) {
+export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync, onUpiChange, onSaveProfile, onResetWorkspace, onFreshDiscussion }) {
   const advancePct = workspace.advancePct ?? 50;
   const profile = workspace.profile || {};
   const profileRate = profile.hourlyRate || null;
@@ -185,6 +187,8 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     setDraft(fresh.draft);
     ignoreWorkspaceRef.current = true;
     setIgnoreWorkspaceReceipt(true);
+    // Clear workspace receipt context too when App exposes a reset.
+    try { (onResetWorkspace || onFreshDiscussion)?.(); } catch { /* App-owned */ }
     setChipsUsed(false);
     setShowChips(true);
     if (clearMessages) {
@@ -216,6 +220,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     confirmNewDiscussion();
   };
   const [listening, setListening] = useState(false);
+  const [micNote, setMicNote] = useState('');
   const recognitionRef = useRef(null);
   const [ttsOn, setTtsOn] = useState(() => {
     try { return localStorage.getItem(TTS_KEY) === '1'; } catch { return false; }
@@ -226,12 +231,19 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   const inputRef = useRef(null);
   const autoOpenedRef = useRef(false);
 
-  const welcome = buildWelcome({
+  const welcomeBase = buildWelcome({
     dismissed,
     profile,
     scopeMemory: workspace.scopeMemory,
     historyCount: workspace.historyCount,
   });
+  const fullName = String(profile.displayName || '').trim();
+  const welcome = {
+    ...welcomeBase,
+    greeting: fullName
+      ? `Hi ${fullName}! I'm ScopeShield AI assistant. How can I help you? Tell me your deal and what the client asked for — I'll price the extra work.`
+      : welcomeBase.greeting.replace("I'm ScopeShield AI.", "I'm ScopeShield AI assistant."),
+  };
 
   // First visit: bubble pulses, chat auto-opens once after ~800ms.
   // Dismissed before (localStorage): never auto-open again.
@@ -272,8 +284,12 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, typing, open]);
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [messages, typing, greetingTyping, open, showChips]);
 
   useEffect(() => {
     if (!open) return;
@@ -392,7 +408,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         clientName: draft.clientName || workspace.clientName,
         scope: draft.scope || workspace.scope || '',
         chat: draft.chat || workspace.chat || '',
-        items: dedupeAuditItems(workspace.items), replies: null,
+        items: normalizeItems(workspace.items, { scope: draft.scope || workspace.scope || '', chat: draft.chat || workspace.chat || '', rate: draft.rate || profileRate || workspace.rate || DEFAULT_RATE }), replies: null,
         upiId: draft.upiId || workspace.upiId || '',
       };
     }
@@ -400,13 +416,33 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const receiptTotals = (receipt) =>
-    computeTotals({ deal: receipt.deal, items: receipt.items, taxRate: workspace.taxRate });
+    signedTotals({ deal: receipt.deal, items: receipt.items, taxRate: workspace.taxRate }, computeTotals);
+
+  // Chat pricing truth = workspace/price book: agreed coverage first,
+  // then price-book flat x quantity (never unit-deal when a book entry
+  // exists), rush as explicit % line, discount as explicit negative line.
+  const normalizeItems = (items, { scope = '', chat = '', rate = DEFAULT_RATE } = {}) =>
+    priceItemsWithPriceBook(
+      applyAgreedCoverageLocal(dedupeAuditItems(items || []), scope, chat),
+      workspace.priceBook || [],
+      { rate, askText: chat }
+    );
 
   const runAudit = async (d) => {
+    // Idempotent repeat: same requirement as current receipt = already
+    // priced, never a second audit / "Audit failed" loop.
+    const current = latestReceiptRef.current;
+    if (current && isSameRequirement(current, d)) {
+      const t = receiptTotals(current);
+      botSay(`Already priced — same requirement as the current receipt. Added scope ${formatCurrency(t.extraTotal, 'INR')}, total ${formatCurrency(t.grand, 'INR')}, advance (${advancePct}%) ${formatCurrency(advanceFor(t.grand, advancePct), 'INR')}. Change the ask or start a new discussion to re-price.`);
+      return;
+    }
     setLastDraft(d);
     setTyping(true);
     try {
-      const { res, data } = await postJson('/api/audit', {
+      let auditResponse;
+      try {
+        auditResponse = await postJson('/api/audit', {
         projectTitle: d.projectTitle || workspace.projectTitle,
         originalScope: d.scope,
         clientChat: d.chat,
@@ -414,15 +450,31 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         currency: 'INR',
         originalDeal: d.deal,
         clientName: d.clientName || workspace.clientName,
-        priceBook: workspace.priceBook || [],
-      });
+          priceBook: workspace.priceBook || [],
+        });
+      } catch (firstErr) {
+        // One automatic retry before any fallback/error is shown.
+        auditResponse = await postJson('/api/audit', {
+          projectTitle: d.projectTitle || workspace.projectTitle,
+          originalScope: d.scope,
+          clientChat: d.chat,
+          hourlyRate: d.rate,
+          currency: 'INR',
+          originalDeal: d.deal,
+          clientName: d.clientName || workspace.clientName,
+          priceBook: workspace.priceBook || [],
+        });
+      }
+      const { res, data } = auditResponse;
       if (!res.ok) {
         throw new Error(
           [data?.error, data?.details].filter(Boolean).join(' — ') ||
             'Audit request failed. Please retry.'
         );
       }
-      const items = dedupeAuditItems(Array.isArray(data.items) ? data.items : []);
+      const items = normalizeItems(Array.isArray(data.items) ? data.items : [], {
+        scope: d.scope, chat: d.chat, rate: d.rate || DEFAULT_RATE,
+      });
       const receipt = {
         discussionId: d.discussionId || discussionIdRef.current,
         // Stable per discussion: re-audit updates Scope Memory, never double-counts.
@@ -511,11 +563,43 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         }
       }
     } catch (err) {
-      push({
-        role: 'bot',
-        type: 'error',
-        text: err.message || 'Could not reach the audit service. Check your connection.',
+      // Manual fallback: price from intake + price book so a service
+      // failure never dead-ends the freelancer without a receipt.
+      const manualItems = buildManualReceiptItems({
+        scope: d.scope, chat: d.chat, rate: d.rate || DEFAULT_RATE,
+        priceBook: workspace.priceBook || [],
       });
+      if (manualItems.length) {
+        const receipt = {
+          discussionId: d.discussionId || discussionIdRef.current,
+          auditId: d.auditId || `chat-${d.discussionId || discussionIdRef.current}`,
+          deal: d.deal, rate: d.rate,
+          clientName: d.clientName || workspace.clientName,
+          projectTitle: d.projectTitle || workspace.projectTitle,
+          scope: d.scope, chat: d.chat, items: manualItems, replies: null,
+          upiId: d.upiId || workspace.upiId || '', manualFallback: true,
+        };
+        ignoreWorkspaceRef.current = false;
+        setIgnoreWorkspaceReceipt(false);
+        setHasReceipt(true);
+        latestReceiptRef.current = receipt;
+        setLatestReceipt(receipt);
+        setStage(null);
+        botSay(`Audit service failed twice (${err.message || 'unreachable'}), so I priced this manually from your price book / rate estimate. Check each line before sending.`);
+        push({ role: 'bot', type: 'receipt', receipt });
+        onAuditSync?.({
+          auditId: receipt.auditId, deal: d.deal, rate: d.rate,
+          clientName: receipt.clientName, projectTitle: receipt.projectTitle,
+          scope: d.scope, chat: d.chat, upiId: receipt.upiId,
+          items: manualItems, replies: null, provider: 'manual-fallback',
+        });
+      } else {
+        push({
+          role: 'bot',
+          type: 'error',
+          text: `Audit failed after one retry: ${err.message || 'could not reach the audit service'}. Your requirement is saved in this chat — tap Retry audit, or rephrase the client ask with exact deliverables.`,
+        });
+      }
     } finally {
       setTyping(false);
     }
@@ -571,7 +655,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     const totals = r
       ? receiptTotals(r)
       : useWorkspace && workspace.items?.length
-        ? computeTotals({ deal: d.deal || workspace.deal || 0, items: workspace.items, taxRate: workspace.taxRate })
+        ? signedTotals({ deal: d.deal || workspace.deal || 0, items: workspace.items, taxRate: workspace.taxRate }, computeTotals)
         : null;
     const clientForMemory = r?.clientName || d.clientName || (useWorkspace ? workspace.clientName : '') || '';
     return {
@@ -791,6 +875,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       advancePct,
       taxRate: workspace.taxRate,
       rate: effReceipt?.rate || profileRate || DEFAULT_RATE,
+      priceBook: workspace.priceBook || [],
       memoryClients,
       memorySummary: workspace.scopeMemory
         ? memorySummaryForChat(workspace.scopeMemory, effReceipt?.clientName || draft.clientName || workspace.clientName || '')
@@ -835,6 +920,24 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         });
         addDecision(intent.kind === 'captions_add' ? 'Captions added priced' : 'Captions removed, receipt kept');
       }
+      if ((intent.kind === 'add_item' || intent.kind === 'discount_apply') && intent.receipt) {
+        pushSnapshot(effReceipt, `before ${intent.kind}`);
+        const receipt = intent.receipt;
+        latestReceiptRef.current = receipt;
+        setLatestReceipt(receipt);
+        setHasReceipt(true);
+        setMessages((prev) => {
+          const next = updateLatestReceiptMessage(prev, receipt);
+          messagesRef.current = next;
+          return next;
+        });
+        onAuditSync?.({
+          auditId: receipt.auditId, deal: receipt.deal, rate: receipt.rate,
+          clientName: receipt.clientName, scope: receipt.scope, chat: receipt.chat,
+          upiId: receipt.upiId, items: receipt.items, replies: receipt.replies, provider: 'nvidia',
+        });
+        addDecision(intent.kind === 'add_item' ? 'Follow-up item added to same receipt' : 'Discount applied to same receipt');
+      }
       if (intent.kind === 'discount') addDecision('Discount floor given: max 10% off added scope, advance gate kept');
       if (intent.kind === 'draft') addDecision('Reply draft given');
       push({ role: 'bot', type: 'reply', text: intent.reply });
@@ -861,6 +964,12 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       !stage && parsed.dealAmount && parsed.originalScope &&
       scopeHasDeliverable(parsed.originalScope) && parsed.clientChat
     );
+    if (explicitRequirement && latestReceiptRef.current &&
+        isSameRequirement(latestReceiptRef.current, parsed)) {
+      const t = receiptTotals(latestReceiptRef.current);
+      botSay(`Already priced — same requirement as the current receipt. Added scope ${formatCurrency(t.extraTotal, 'INR')}, total ${formatCurrency(t.grand, 'INR')}, advance (${advancePct}%) ${formatCurrency(advanceFor(t.grand, advancePct), 'INR')}. Change the ask or start a new discussion to re-price.`);
+      return;
+    }
     let base = { ...draft };
     if (explicitRequirement && !isSameDiscussion(latestReceiptRef.current, parsed)) {
       // New client/deal = NEW discussion: archive previous, fresh receipt,
@@ -1007,11 +1116,14 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     }
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!Recognition) {
+      setMicNote('Mic not supported in this browser — Chrome/Edge support voice typing. Type or paste your requirement below instead.');
       botSay(
         'Voice typing is not supported in this browser (Chrome/Edge support it). Type or paste your requirement instead.'
       );
+      inputRef.current?.focus();
       return;
     }
+    setMicNote('');
     const rec = new Recognition();
     rec.lang = 'en-IN';
     rec.interimResults = true;
@@ -1041,7 +1153,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const approvalUrlFor = (receipt) => {
-    const { extras, grand } = receiptTotals(receipt);
+    const { grand } = receiptTotals(receipt);
     return encodeQuoteToUrl({
       quoteNo: workspace.quoteNo,
       freelancerName: workspace.freelancerName,
@@ -1054,16 +1166,21 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
       paymentInfo: receipt.upiId || '',
       advancePct: advancePct,
       advanceAmount: advanceFor(grand, advancePct),
-      extras: extras.map((e) => ({
-        title: e.title,
-        hours: e.estimated_hours,
-        rate: receipt.rate,
-        flat_fee: Boolean(e.flat_fee),
-        price_basis: e.price_basis || (e.flat_fee ? 'flat' : 'hours'),
-        price_book_label: e.price_book_label || '',
-        basis: e.value_rationale || '',
-        price: itemPrice(e),
-      })),
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      extras: receipt.items
+        .filter((e) => e.included !== false)
+        .map((e) => ({
+          title: e.title,
+          hours: e.estimated_hours,
+          rate: receipt.rate,
+          quantity: e.quantity,
+          category: e.category,
+          flat_fee: Boolean(e.flat_fee),
+          price_basis: e.price_basis || (e.flat_fee ? 'flat' : 'hours'),
+          price_book_label: e.price_book_label || '',
+          basis: e.value_rationale || '',
+          price: lineAmount(e),
+        })),
     });
   };
 
@@ -1128,8 +1245,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
   };
 
   const handleWelcomeChip = async (id) => {
-    setChipsUsed(true);
-    setShowChips(false);
+    if (id === 'hinglish') { setChipsUsed(true); setShowChips(false); }
     if (id === 'hinglish') {
       if (typing) return;
       stopSpeaking();
@@ -1146,13 +1262,13 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
         setTyping(false);
       }
     } else if (id === 'draft') {
-      if (latestReceipt) handleDraftReply(latestReceipt);
-      else {
-        botSay('Share your deal and what the client asked for first — I will price it, then draft the reply.');
-        inputRef.current?.focus();
-      }
+      // Prefill for edit; nothing sends until Harsh taps Send.
+      setInput(latestReceipt
+        ? 'Draft a polite reply to the client about this extra work'
+        : 'Draft a polite reply to the client — deal ₹, agreed scope: , client now wants: ');
+      inputRef.current?.focus();
     } else {
-      botSay('Tell me the deal amount, what was agreed, and what the client wants now.');
+      setInput('Deal ₹, agreed scope: , client now wants: ');
       inputRef.current?.focus();
     }
   };
@@ -1171,7 +1287,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               Receipt
             </span>
             <span className="font-mono text-[11px] text-[#5C636E]">
-              {archived ? 'Archived discussion — separate, not in current total' : `#${workspace.quoteNo}`}
+              {archived ? 'Archived — not in current total' : `#${workspace.quoteNo || 'new quote'}`}
             </span>
           </div>
           <dl className="mt-3 space-y-2 text-[13px]">
@@ -1181,16 +1297,16 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </div>
             <div className="border-t border-dashed border-[#D8D5CC]" />
             {receipt.items.map((item) => {
-              const price = itemPrice(item);
-              const free = item.category === 'in_scope' || price === 0;
-              const excluded = !item.included && item.category !== 'in_scope';
+              const price = lineAmount(item);
+              const free = item.category === 'in_scope' || item.price_basis === 'covered';
+              const excluded = !item.included && !free;
               return (
                 <div key={item.id} className="flex justify-between gap-3">
                   <dt className={excluded ? 'text-[#5C636E] line-through' : 'text-[#3F4650]'}>
                     {item.title}
                     {excluded ? ' (not included)' : ''}
                     <span className="block text-[11px] text-[#5C636E]">
-                      {priceMathLabel(item, receipt.rate, 'INR')}
+                      {receiptLineLabel(item, receipt.rate)}
                     </span>
                   </dt>
                   <dd
@@ -1198,7 +1314,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                       free ? 'text-[#5C636E]' : 'text-[#0F766E]'
                     }`}
                   >
-                    {free ? 'Free' : excluded ? 'Not included' : `+${formatCurrency(price, 'INR')}`}
+                    {free ? 'Free' : excluded ? 'Not included' : price < 0 ? `-${formatCurrency(Math.abs(price), 'INR')}` : `+${formatCurrency(price, 'INR')}`}
                   </dd>
                 </div>
               );
@@ -1206,13 +1322,14 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             <div className="flex justify-between gap-3">
               <dt className="text-[#3F4650]">Added scope</dt>
               <dd className="font-mono font-semibold text-[#0F766E]">
-                {addedScopeEquation(extras, 'INR')}
+                {addedScopeEquation(extras.filter((e) => !isDiscountItem(e)), 'INR')}
+                {receiptTotals(receipt).discountTotal ? ` ${formatCurrency(receiptTotals(receipt).discountTotal, 'INR')} = ${formatCurrency(extraTotal, 'INR')}` : ''}
               </dd>
             </div>
             {taxAmt > 0 && (
               <div className="flex justify-between gap-3">
                 <dt className="text-[#3F4650]">
-                  {taxLabel(workspace.taxRate, extraTotal, taxAmt, 'INR')}
+                  GST {workspace.taxRate}% on added scope only ({formatCurrency(extraTotal, 'INR')})
                 </dt>
                 <dd className="font-mono font-semibold">{formatCurrency(taxAmt, 'INR')}</dd>
               </div>
@@ -1232,7 +1349,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               <dt className="font-bold text-[#065F46]">Advance to start ({advancePct}%)</dt>
               <dd className="font-mono font-extrabold text-[#065F46]">{formatCurrency(advanceAmount, 'INR')}</dd>
             </div>
-            <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, advancePct, 'INR')}. Work starts after client approves and advance is confirmed.</p>
+            <p className="text-[11px] text-[#5C636E]">{advanceLabel(grand, advancePct, 'INR')}. Balance after advance {formatCurrency(Math.max(0, grand - advanceAmount), 'INR')}. Work starts after client approves and advance is confirmed.</p>
             {(() => {
               // Current-discussion recovery proof only; historical totals
               // appear only when the user explicitly asks for history.
@@ -1267,6 +1384,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             </p>
           )}
         </div>
+        {!archived && (
         <div className="mt-2.5 flex flex-wrap gap-2">
           <button
             type="button"
@@ -1304,6 +1422,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             Draft Reply
           </button>
         </div>
+        )}
       </div>
     );
   };
@@ -1333,8 +1452,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               type="button"
               onClick={toggleTts}
               aria-label={ttsOn ? 'Turn voice replies off' : 'Turn voice replies on'}
+              title={ttsOn ? 'Voice replies on — tap to turn off' : 'Voice replies off — tap to hear replies aloud'}
               aria-pressed={ttsOn}
-              className={`min-w-[44px] min-h-[44px] rounded-lg hover:bg-white/10 flex items-center justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${ttsOn ? 'text-emerald-300' : 'text-white/70'}`}
+              className={`min-w-[44px] min-h-[44px] px-2 rounded-lg hover:bg-white/10 flex items-center gap-1.5 justify-center cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${ttsOn ? 'text-emerald-300' : 'text-white'}`}
             >
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M4 9v6h4l5 4V5L8 9H4Z" fill="currentColor" />
@@ -1344,6 +1464,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                   <path d="m16 9 6 6M22 9l-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
                 )}
               </svg>
+              <span className="text-[11px] font-bold">{ttsOn ? 'Voice on' : 'Voice off'}</span>
             </button>
             <button
               type="button"
@@ -1549,7 +1670,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
             )}
 
             {(showChips || shouldShowWelcomeChips(messages, chipsUsed)) && !typing && !greetingTyping && messages.length > 0 && (
-              <div className="flex flex-wrap gap-2 pt-1" aria-label="Suggested actions">
+              <div className="pt-1" aria-label="Suggested actions">
+              <p className="text-[11px] text-[#5C636E] mb-1.5">Tap a chip to edit it before sending — the Hinglish example runs instantly.</p>
+              <div className="flex flex-wrap gap-2">
                 {welcome.chips.map((chip) => (
                   <button
                     key={chip.id}
@@ -1561,10 +1684,15 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                   </button>
                 ))}
               </div>
+              </div>
             )}
           </div>
 
+          {micNote && (
+            <p role="status" className="shrink-0 bg-amber-50 border-t border-amber-200 px-3.5 py-2 text-xs leading-relaxed text-amber-900">{micNote}</p>
+          )}
           <form
+            style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}
             className="shrink-0 border-t border-[#E5E3DC] bg-white p-3 flex items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault();
@@ -1587,8 +1715,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
               type="button"
               onClick={toggleMic}
               aria-label={listening ? 'Stop voice typing' : 'Voice type your requirement'}
+              title={listening ? 'Listening — tap to stop' : 'Voice type (Chrome/Edge); transcript stays editable before sending'}
               aria-pressed={listening}
-              className={`min-w-[48px] min-h-[48px] rounded-xl border flex items-center justify-center transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40 ${
+              className={`min-w-[48px] min-h-[48px] px-2 rounded-xl border flex items-center gap-1 justify-center transition cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40 ${
                 listening
                   ? 'bg-rose-600 border-rose-600 text-white animate-pulse'
                   : 'bg-white border-[#D8D5CC] text-[#111315] hover:border-[#0F766E]'
@@ -1598,14 +1727,17 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                 <rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" />
                 <path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
               </svg>
+              <span className="text-[11px] font-bold">{listening ? 'Stop' : 'Mic'}</span>
             </button>
             <button
               type="submit"
               aria-label="Send message"
+              title="Send message"
               disabled={typing || !input.trim()}
-              className="min-w-[48px] min-h-[48px] rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white flex items-center justify-center transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
+              className="min-w-[48px] min-h-[48px] px-3 rounded-xl bg-[#0B5F57] hover:bg-[#084A44] text-white flex items-center gap-1.5 justify-center transition cursor-pointer disabled:bg-[#5C636E] disabled:text-white disabled:cursor-not-allowed focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/40"
             >
               <IconSend />
+              <span className="text-xs font-extrabold">Send</span>
             </button>
           </form>
         </div>

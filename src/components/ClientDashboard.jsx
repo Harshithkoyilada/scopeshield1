@@ -22,6 +22,7 @@ export default function ClientDashboard({
   priceBook,
   clients,
   selectedClientName,
+  workspaceClientName,
   profileSetUp,
   onOpenProfile,
   onAddClient,
@@ -34,10 +35,15 @@ export default function ClientDashboard({
   const [newNote, setNewNote] = useState('');
   const [expandedKey, setExpandedKey] = useState('');
   const [addError, setAddError] = useState('');
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState('');
 
   const submitAdd = () => {
     if (!newName.trim()) {
-      setAddError('Enter the client name first.');
+      setAddError('Client name is empty — enter the client name first.');
+      return;
+    }
+    if (/^(client|customer|unknown|client name|the client)$/i.test(newName.trim())) {
+      setAddError('Use the client\u2019s real name, not \u201cClient\u201d — receipts save under this name.');
       return;
     }
     setAddError('');
@@ -74,7 +80,7 @@ export default function ClientDashboard({
           {[
             ['Hourly rate', profile.hourlyRate ? `${inr(profile.hourlyRate)}/hr` : 'Not set'],
             ['Per edit', profile.perEditRate ? inr(profile.perEditRate) : 'Not set'],
-            ['Advance', `${profile.advancePct ?? 50}% before extra work`],
+            ['Advance', `${profile.advancePct ?? 50}% of updated total`],
             ['UPI for QR', profile.upiId ? 'Set ✓' : 'Not set'],
           ].map(([label, value]) => (
             <div key={label} className="rounded-xl bg-white/10 px-3 py-2.5">
@@ -120,7 +126,7 @@ export default function ClientDashboard({
         }}
       >
         <div className="flex-1">
-          <label htmlFor="new-client-name" className="block text-[11px] font-bold uppercase tracking-wider text-[#5C636E] mb-1">
+          <label htmlFor="new-client-name" className="block text-[11px] font-bold uppercase tracking-wider text-[#3F4650] mb-1">
             New client name
           </label>
           <input
@@ -132,7 +138,7 @@ export default function ClientDashboard({
           />
         </div>
         <div className="flex-1">
-          <label htmlFor="new-client-note" className="block text-[11px] font-bold uppercase tracking-wider text-[#5C636E] mb-1">
+          <label htmlFor="new-client-note" className="block text-[11px] font-bold uppercase tracking-wider text-[#3F4650] mb-1">
             Note (optional)
           </label>
           <input
@@ -177,7 +183,14 @@ export default function ClientDashboard({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="font-bold text-[#111315] truncate">{client.name}</p>
+                    <p className="font-bold text-[#111315] break-words">{client.name}</p>
+                    {selected && workspaceClientName &&
+                      workspaceClientName.trim().toLowerCase() !== client.name.trim().toLowerCase() && (
+                        <p className="text-[11px] font-semibold text-amber-800">
+                          Workspace receipt still belongs to {workspaceClientName} — tap New
+                          requirement to start fresh for {client.name}.
+                        </p>
+                      )}
                     <p className="text-[11px] text-[#5C636E]">
                       {client.note || (client.sampleOnly ? 'Sample client' : 'Client')}
                       {client.lastDate ? ` · last ${fmtDate(client.lastDate)}` : ''}
@@ -222,12 +235,46 @@ export default function ClientDashboard({
                   <button
                     type="button"
                     aria-label={`Delete ${client.name}`}
-                    onClick={() => onDeleteClient(client)}
-                    className="min-h-[44px] px-3 rounded-xl bg-white border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-rose-600/20"
+                    aria-expanded={confirmDeleteKey === client.key}
+                    onClick={() =>
+                      setConfirmDeleteKey(confirmDeleteKey === client.key ? '' : client.key)
+                    }
+                    className="min-h-[44px] px-3 rounded-xl bg-white border border-rose-300 text-rose-700 text-xs font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-rose-600/20"
                   >
                     Delete
                   </button>
                 </div>
+                {confirmDeleteKey === client.key && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 p-3 space-y-2"
+                  >
+                    <p className="text-xs font-semibold text-rose-900">
+                      Delete {client.name} and their {client.receiptCount} receipt
+                      {client.receiptCount === 1 ? '' : 's'} from this device? This cannot be
+                      undone.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteKey('');
+                          onDeleteClient(client);
+                        }}
+                        className="min-h-[44px] px-4 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-rose-600/30"
+                      >
+                        Yes, delete {client.name}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteKey('')}
+                        className="min-h-[44px] px-4 rounded-xl bg-white border border-[#D8D5CC] text-xs font-bold cursor-pointer focus:outline-none focus-visible:ring-4 focus-visible:ring-emerald-600/30"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {expanded &&
                   (client.receipts.length === 0 ? (
                     <p className="text-xs text-[#5C636E]">No receipts yet for {client.name}.</p>
@@ -235,8 +282,12 @@ export default function ClientDashboard({
                     <ul className="space-y-2 list-none p-0">
                       {client.receipts.map((r, idx) => (
                         <li key={r.id || idx} className="rounded-xl border border-[#E5E3DC] bg-[#FAF9F6] p-3 text-xs">
-                          <div className="flex flex-wrap justify-between gap-2 font-bold text-[#111315]">
-                            <span>{fmtDate(r.date)}{r.sample ? ' · sample' : ''}</span>
+                          <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 font-bold text-[#111315]">
+                            <span>
+                              {fmtDate(r.date)}
+                              {r.quoteNo ? ` · #${r.quoteNo}` : ''}
+                              {r.sample ? ' · sample' : ''}
+                            </span>
                             <span>Total {inr(r.total)}</span>
                           </div>
                           <p className="mt-1 text-[#5C636E]">
