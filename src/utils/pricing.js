@@ -293,7 +293,11 @@ export function applyAgreedScopeCoverage(items, agreedScopeText) {
   for (const item of list) {
     if (
       !item || item.category === 'in_scope' || item.coverage_exempt ||
-      item.price_basis === 'rush' || item.price_basis === 'discount'
+      item.price_basis === 'rush' || item.price_basis === 'discount' ||
+      // Already split by audit API: re-applying in workspace/chat must
+      // not re-cover the priced extra line (live duplicate-covered bug).
+      item.coverage || Number(item.covered_quantity) > 0 ||
+      item.chargeable_quantity !== undefined
     ) {
       out.push(item ? { ...item } : item);
       continue;
@@ -369,9 +373,23 @@ export function applyAgreedScopeCoverage(items, agreedScopeText) {
       covered_by_agreed_scope: false,
       coverage,
       reason: `${coveredQty} of ${askQty} covered by agreed scope; ${extraQty} extra beyond it.`,
+      title: /\bextra\b/i.test(item.title || '') ? item.title : `${extraQty} extra ${kind}${extraQty === 1 ? '' : 's'}`,
     });
   }
-  return out;
+  // Dedupe identical lines (model sometimes returns the same extra twice).
+  const seen = new Map(); const deduped = [];
+  for (const i of out) {
+    if (!i) continue;
+    const key = `${String(i.title||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()}|${i.category}|${itemPrice(i)}|${i.quantity||1}`;
+    if (seen.has(key)) {
+      // Identical covered lines merge quantity; identical priced extras
+      // are model duplicates and drop (never double-charge).
+      if (i.category === 'in_scope') { const first = seen.get(key); first.quantity = (first.quantity||1) + (i.quantity||1); }
+      continue;
+    }
+    const copy = { ...i }; seen.set(key, copy); deduped.push(copy);
+  }
+  return deduped;
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +452,11 @@ export function applyRushAndDiscount(items, askText, priceBook = []) {
   }
 
   const discountPct = parseDiscountPct(text);
+  // Model often adds a zero "10% discount request" line; the explicit
+  // negative line below is the only discount line allowed.
+  list = list.filter((i) => !(i && /\bdiscount\b/i.test(i.title || '') && itemPrice(i) === 0));
   if (discountPct > 0) {
+    list = list.filter((i) => !(i && (i.price_basis === 'discount' || /\bdiscount\b/i.test(i.title || ''))));
     const base = Math.max(0, list
       .filter((i) => i && i.category !== 'in_scope' && i.included !== false &&
         i.price_basis !== 'discount')

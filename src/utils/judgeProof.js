@@ -4,7 +4,7 @@
 // pure functions own those jobs; no network, no invented values.
 
 import { computeTotals, itemPrice } from './pricing.js';
-import { findFuzzyItem, parseFollowUpAdd, buildAddItem, discountItem, priceItemsWithPriceBook, signedTotals, lineAmount, matchPriceBookLocal } from './intake.js';
+import { findFuzzyItem, parseFollowUpAdd, buildAddItem, discountItem, priceItemsWithPriceBook, signedTotals, lineAmount, matchPriceBookLocal, parseRequirement, scopeHasDeliverable } from './intake.js';
 
 export const inr = (n) => `₹${Math.round(Number(n) || 0).toLocaleString('en-IN')}`;
 
@@ -355,6 +355,8 @@ export function clientPattern(summary) {
 // receipt + registry + snapshots + full messages so order is testable.
 
 export function dedupeAuditItems(items = []) {
+  const hasRealDiscount = (items || []).some((i) => /\bdiscount\b/i.test(i?.title || '') && Math.round(Number(i?.suggested_price ?? i?.price) || 0) < 0);
+  if (hasRealDiscount) items = (items || []).filter((i) => !(/\bdiscount\b/i.test(i?.title || '') && Math.round(Number(i?.suggested_price ?? i?.price) || 0) === 0));
   const seen = new Set();
   const out = [];
   for (const item of items || []) {
@@ -403,6 +405,13 @@ export function deterministicIntent(text, ctx = {}) {
     memoryClients = [], priceBook = [],
   } = ctx;
   if (!t) return null;
+  // Current requirement wins over archived/history/recall: a fresh
+  // deal+scope+ask must price, never return an archived summary.
+  // Only an explicit history-print request overrides this.
+  const req = parseRequirement(t);
+  const requirementLike = Boolean(req.dealAmount && (req.clientChat || /\b(wants|asked|asks|make|need|chahiye|bana do)\b/i.test(t)) &&
+    (req.originalScope ? scopeHasDeliverable(req.originalScope) : /\b(reels?|thumbnails?|posts?|videos?|captions?)\b/i.test(t)));
+  if (requirementLike && !isHistoryRequest(t)) return null;
   if (/^(new discussion|new client|start fresh|fresh start|reset|start over|new receipt|fresh receipt)[.! ]*$/i.test(t) ||
       /\b(start|begin|open)\s+(a\s+)?(new|fresh)\s+(discussion|client|receipt|chat)\b/i.test(t) ||
       /\bnew discussion\b/i.test(t) || /\bstart fresh\b/i.test(t)) {

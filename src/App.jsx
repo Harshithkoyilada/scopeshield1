@@ -2510,14 +2510,14 @@ export default function App() {
                 </button>
               </div>
             ) : (
-            <div className="stage-3d">
+            <div className="stage-3d scroll-mt-28">
               {rightFace === 'invoice' ? (
                 <div
                   key="face-invoice"
                   ref={paperRef}
                   onPointerMove={handlePaperMove}
                   onPointerLeave={handlePaperLeave}
-                  className="paper-3d flip-paper print-only-paper rounded-2xl bg-white border border-[#E5E3DC] p-4 sm:p-8 space-y-6"
+                  className="paper-3d flip-paper print-only-paper scroll-mt-28 rounded-2xl bg-white border border-[#E5E3DC] p-4 pt-6 sm:p-8 sm:pt-10 space-y-6"
                 >
                   <div className="flex items-start justify-between gap-4 pb-5 border-b border-[#E5E3DC]">
                     <div>

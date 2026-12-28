@@ -335,32 +335,47 @@ const isExtraWording = (item) =>
 // "extra" wording is always extra, even inside the agreed count.
 export function applyAgreedCoverageLocal(items = [], agreedText = '', askText = '') {
   const counts = agreedCounts(agreedText);
-  return (items || []).map((item) => {
-    if (!item || item.category === 'in_scope') return item;
+  const mapped = (items || []).flatMap((item) => {
+    if (!item || item.category === 'in_scope' || item.coverage || Number(item.covered_quantity) > 0) return [item];
     const unit = unitOf(`${item.title || ''} ${item.client_quote || ''}`);
     if (!unit || !counts[unit] || isExtraWording(item)) {
       const q = itemQuantity(item, askText);
-      return { ...item, quantity: q, covered_quantity: 0, chargeable_quantity: q };
+      return [{ ...item, quantity: q, covered_quantity: 0, chargeable_quantity: q }];
     }
     const qty = itemQuantity(item, askText);
     const covered = Math.min(qty, counts[unit]);
     const chargeable = qty - covered;
     if (chargeable <= 0) {
-      return {
+      return [{
         ...item, category: 'in_scope', suggested_price: 0, price: 0,
         quantity: qty, covered_quantity: covered, chargeable_quantity: 0,
         price_basis: 'covered',
         value_rationale: `Covered: ${qty} ${unit}${qty > 1 ? 's' : ''} inside agreed ${counts[unit]}`,
-      };
+      }];
     }
     const total = Math.max(0, Math.round(Number(item.suggested_price ?? item.price) || 0));
     const unitPrice = Number(item.unit_price) > 0 ? Number(item.unit_price) : null;
     const scaled = unitPrice ? Math.round(unitPrice * chargeable) : Math.round((total * chargeable) / qty);
-    return {
-      ...item, suggested_price: scaled, price: scaled,
-      quantity: chargeable, covered_quantity: covered, chargeable_quantity: chargeable,
-      value_rationale: `${chargeable} of ${qty} ${unit}s beyond agreed ${counts[unit]} (${covered} covered free)`,
-    };
+    const coverage = { kind: unit, agreedQty: counts[unit], askQty: qty, coveredQty: covered, extraQty: chargeable };
+    return [
+      { ...item, id: `${item.id || 'item'}-covered`, category: 'in_scope', suggested_price: 0, price: 0,
+        quantity: covered, covered_quantity: covered, chargeable_quantity: 0, price_basis: 'covered', coverage,
+        title: `${covered} ${unit}${covered === 1 ? '' : 's'} (agreed)`,
+        value_rationale: `Covered: ${covered} ${unit}${covered > 1 ? 's' : ''} inside agreed ${counts[unit]}` },
+      { ...item, suggested_price: scaled, price: scaled, coverage,
+        title: /\bextra\b/i.test(item.title || '') ? item.title : `${chargeable} extra ${unit}${chargeable === 1 ? '' : 's'}`,
+        quantity: chargeable, covered_quantity: covered, chargeable_quantity: chargeable,
+        value_rationale: `${chargeable} of ${qty} ${unit}s beyond agreed ${counts[unit]} (${covered} covered free)` },
+    ];
+  });
+  const seen = new Set();
+  return mapped.filter((i) => {
+    if (!i) return false;
+    if (/\bdiscount\b/i.test(i.title || '') && Math.round(Number(i.suggested_price ?? i.price) || 0) === 0 &&
+        mapped.some((x) => x !== i && /\bdiscount\b/i.test(x.title || '') && Math.round(Number(x.suggested_price ?? x.price) || 0) < 0)) return false;
+    const key = `${String(i.title||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()}|${i.category}|${Math.round(Number(i.suggested_price ?? i.price)||0)}|${i.quantity||1}`;
+    if (seen.has(key)) return false;
+    seen.add(key); return true;
   });
 }
 

@@ -187,8 +187,9 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
     setDraft(fresh.draft);
     ignoreWorkspaceRef.current = true;
     setIgnoreWorkspaceReceipt(true);
-    // Clear workspace receipt context too when App exposes a reset.
-    try { (onResetWorkspace || onFreshDiscussion)?.(); } catch { /* App-owned */ }
+    // Preserve workspace receipt: new chat discussion archives chat
+    // context only; wiping the main form/receipt surprised users.
+    void onResetWorkspace; void onFreshDiscussion;
     setChipsUsed(false);
     setShowChips(true);
     if (clearMessages) {
@@ -1513,7 +1514,7 @@ export default function ChatBubble({ open, onOpenChange, workspace, onAuditSync,
                onKeyDown={(e) => { if (e.key === 'Escape') setShowNewDiscussionConfirm(false); }}
              >
                <p id="new-discussion-confirm-text" className="text-[13px] leading-relaxed">
-                 Start a new discussion? Current receipt is archived separately and a fresh receipt starts.
+                 Start a new discussion? Chat receipt is archived separately; workspace receipt stays as-is until you run a new audit.
                </p>
                <div className="mt-3 flex flex-col sm:flex-row gap-2">
                  <button
