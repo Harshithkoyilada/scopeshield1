@@ -1,6 +1,6 @@
 import { formatCurrency } from '../data/presets.js';
 import { computeTotals, addedScopeEquation } from './pricing.js';
-import { lineAmount, isDiscountItem, receiptLineLabel, signedTotals } from './intake.js';
+import { lineAmount, isDiscountItem, receiptLineLabel, signedTotals, itemQuantity } from './intake.js';
 import { advanceFor, advanceLabel, ADVANCE_PCT } from './advance.js';
 import { buildUpiQrDataUrl, isValidUpiIdForQr } from './shareQuote.js';
 
@@ -18,7 +18,18 @@ function fmtDate(d) {
 
 export function receiptModel(data = {}) {
   const deal = Math.min(100000000, Math.max(0, Math.round(Number(data.deal) || 0)));
-  const items = Array.isArray(data.items) ? data.items.slice(0, 30) : [];
+  // Normalize quantity before totals/labels: quantity may be total ask
+  // (3) while title says "1 extra" — rescale price to chargeable qty.
+  const items = (Array.isArray(data.items) ? data.items.slice(0, 30) : []).map((item) => {
+    if (!item || item.category === 'in_scope') return item;
+    const q = itemQuantity(item);
+    const carried = Math.round(Number(item.quantity) || 0);
+    if (!carried || q >= carried) return { ...item, quantity: Math.max(q, carried || q) };
+    const unit = Number(item.price_book_unit_price ?? item.unit_price) || 0;
+    const price = unit > 0 ? Math.round(unit * q)
+      : Math.round((Math.max(0, Number(item.suggested_price ?? item.price) || 0) * q) / carried);
+    return { ...item, quantity: q, chargeable_quantity: q, suggested_price: price, price };
+  });
   const taxRate = Math.min(28, Math.max(0, Number(data.taxRate) || 0));
   const totals = signedTotals({ deal, items, taxRate }, computeTotals);
   const advancePct = data.advancePct === undefined

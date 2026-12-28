@@ -1,7 +1,7 @@
 import { applyCors, isRateLimited, callModel, parseModelJson } from './_provider.js';
 import { sanitizePriceBook, matchPriceBookEntry, matchPriceBookEntryWithQuantity, priceBookPromptLines } from './_priceBook.js';
 import {
-  applyAgreedScopeCoverage, applyRushAndDiscount, parseDeliverableQuantity,
+  applyAgreedScopeCoverage, applyRushAndDiscount, parseDeliverableQuantity, parseExtraQuantity,
   detectDeliverableKind, MAX_DEAL_AMOUNT, MAX_HOURLY_RATE, MAX_ITEM_HOURS, MAX_AUDIT_ITEMS,
 } from '../src/utils/pricing.js';
 
@@ -387,8 +387,12 @@ Return ONLY valid JSON matching this exact schema:
       const itemUnitMatch = quoteUnitMatch || (Boolean(unitDeal) && !unitApplied && !bookFlat && !bookCovered &&
         new RegExp(`\\b${unitDeal.unit}\\b`, 'i').test(`${item.title || ''} ${item.client_quote || ''}`));
       if (itemUnitMatch) unitApplied = true;
+      // Labelled extra qty ("1 extra reels") beats total-ask numbers in
+      // the client quote ("3 reels total"); never max() them together.
+      const labelledExtraQty = parseExtraQuantity(item.title, detectDeliverableKind(item.title)) ||
+        parseExtraQuantity(item.client_quote, detectDeliverableKind(item.title));
       const bookQty = bookFlat
-        ? Math.max(bookMatch.quantity || 1,
+        ? labelledExtraQty || Math.max(bookMatch.quantity || 1,
             parseDeliverableQuantity(item.client_quote, detectDeliverableKind(item.title)) || 1)
         : 1;
       if (bookCovered) category = 'in_scope';

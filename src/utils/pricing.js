@@ -231,6 +231,28 @@ export function parseDeliverableQuantity(text, kind = null) {
   return null;
 }
 
+// Quantity explicitly labelled extra ("1 extra reels", "extra 2 reels",
+// "3 more reels"). This beats a total-ask quantity field: agreed 2 +
+// total 3 arrives as quantity=3 titled "1 extra reels" and must charge 1.
+export function parseExtraQuantity(text, kind = null) {
+  const norm = normalizeKindText(text);
+  if (!norm) return null;
+  const words = norm.split(' ');
+  const extraWords = new Set(['extra','additional','more','another','aur']);
+  for (let i=0;i<words.length;i++) {
+    const qty = /^\d+$/.test(words[i]) ? Number(words[i]) : NUMBER_WORDS[words[i]];
+    if (!qty || qty<=0 || qty>1000) continue;
+    const window = words.slice(Math.max(0,i-2), Math.min(words.length,i+5));
+    if (!window.some(w=>extraWords.has(w))) continue;
+    for (let j=i+1;j<=Math.min(i+4,words.length-1);j++) {
+      const k=KIND_OF_WORD[words[j]];
+      if (k && (!kind || k===kind)) return qty;
+      if (k && kind && k!==kind) break;
+    }
+  }
+  return null;
+}
+
 const EXCLUSION_RE = /\b(exclude|excludes|excluded|excluding|without|not included|no)\b/;
 
 // Quantities promised in the agreed scope text, e.g.
@@ -317,9 +339,17 @@ export function applyAgreedScopeCoverage(items, agreedScopeText) {
     }
     const askText = itemAskText(item);
     if (EXTRA_WORDING_RE.test(askText)) {
-      // "Extra" = beyond agreed by definition; never covered, and it
-      // does not consume the agreed quantity.
-      out.push({ ...item });
+      // "Extra" = beyond agreed by definition; never covered. But the
+      // quantity field may carry the TOTAL ask (3) while the title says
+      // "1 extra" — charge the labelled extra qty, rescaling price.
+      const labelled = parseExtraQuantity(item.title, kind) || parseExtraQuantity(item.client_quote, kind);
+      const carried = Math.round(Number(item.quantity) || 0);
+      if (labelled && carried && labelled < carried) { // only shrink total-ask inflation; hours price may already cover labelled qty
+        const unit = Number(item.price_book_unit_price ?? item.unit_price) || 0;
+        const scaled = unit > 0 ? Math.round(unit * labelled) : Math.round((itemPrice(item) * labelled) / carried);
+        out.push({ ...item, quantity: labelled, chargeable_quantity: labelled,
+          suggested_price: scaled, ...(item.price !== undefined ? { price: scaled } : {}) });
+      } else out.push({ ...item });
       continue;
     }
     const askQty = Math.max(

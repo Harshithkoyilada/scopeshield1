@@ -315,6 +315,24 @@ export function agreedCounts(agreedText) {
   return counts;
 }
 
+
+export function explicitExtraQuantity(item) {
+  const text = `${item?.title || ''} ${item?.client_quote || ''}`;
+  const unit = unitOf(text);
+  if (!unit) return null;
+  const t = text.toLowerCase();
+  const nums = Object.keys(NUMBER_WORDS).join('|');
+  const patterns = [
+    new RegExp(`\\b(\\d+|${nums})\\s+(?:extra|additional|more|aur)\\s+(?:[a-z]+\\s+){0,2}?${unit}s?\\b`),
+    new RegExp(`\\b(?:extra|additional|more|aur)\\s+(\\d+|${nums})\\s+(?:[a-z]+\\s+){0,2}?${unit}s?\\b`),
+  ];
+  for (const re of patterns) {
+    const m = t.match(re);
+    if (m) { const q = NUMBER_WORDS[m[1]] || Number(m[1]); if (q > 0) return Math.min(1000, q); }
+  }
+  return null;
+}
+
 export function itemQuantity(item, askText = '') {
   // Already-split extra line: chargeable/extra quantity wins over the
   // total ask quantity (agreed 2 + ask 3 => charge 1, never 3).
@@ -326,6 +344,10 @@ export function itemQuantity(item, askText = '') {
   if (item?.category !== 'in_scope' && Number.isFinite(extraQty) && extraQty > 0) {
     return Math.min(1000, Math.round(extraQty));
   }
+  // Title/quote labelled extra qty beats quantity field, which may be
+  // total ask (agreed 2 + total 3, title "1 extra reels", quantity=3).
+  const labelledExtra = explicitExtraQuantity(item);
+  if (labelledExtra) return labelledExtra;
   const explicit = Number(item?.quantity);
   if (Number.isFinite(explicit) && explicit > 0) return Math.min(1000, Math.round(explicit));
   const unit = unitOf(`${item?.title || ''} ${item?.client_quote || ''}`);
