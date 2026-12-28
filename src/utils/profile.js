@@ -8,7 +8,9 @@ export const MAX_PRICE_BOOK_ROWS = 30;
 
 export const DEFAULT_PROFILE = Object.freeze({
   displayName: '',
+  role: '',
   hourlyRate: null,
+  perEditRate: null,
   upiId: '',
   taxRate: 0,
   advancePct: 50,
@@ -40,9 +42,12 @@ function clampNumber(v, min, max, fallback) {
 export function validateProfile(raw) {
   const p = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const rate = Number(p.hourlyRate);
+  const perEdit = Number(p.perEditRate);
   return {
     displayName: cleanText(p.displayName, 80),
+    role: cleanText(p.role, 80),
     hourlyRate: Number.isFinite(rate) && rate > 0 ? Math.min(1000000, Math.round(rate)) : null,
+    perEditRate: Number.isFinite(perEdit) && perEdit > 0 ? Math.min(10000000, Math.round(perEdit)) : null,
     upiId: isValidUpiId(p.upiId) ? String(p.upiId).trim() : '',
     taxRate: clampNumber(p.taxRate, 0, 100, 0),
     advancePct: clampNumber(p.advancePct, 0, 100, 50),

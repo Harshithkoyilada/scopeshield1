@@ -5,6 +5,7 @@ import ClientApprovalView from './components/ClientApprovalView';
 import LandingHero from './components/LandingHero';
 import ChatBubble from './components/ChatBubble';
 import SettingsPanel from './components/SettingsPanel';
+import ClientDashboard from './components/ClientDashboard';
 import {
   loadProfile, saveProfile, clearProfile, loadPriceBook, savePriceBook, resetPriceBook,
 } from './utils/profile';
@@ -18,6 +19,10 @@ import {
 } from './utils/advance';
 import { downloadReceiptImage, downloadReceiptPdf, shareReceiptWhatsApp } from './utils/receipt';
 import { clientPattern } from './utils/judgeProof';
+import {
+  loadClientRegistry, saveClientRegistry, addClient, removeClient,
+  buildClientDashboard, profileIsSetUp,
+} from './utils/clientStore';
 
 const HISTORY_KEY = 'scopeshield_redline_v3';
 
@@ -304,6 +309,7 @@ export default function App() {
   const [auditModeBadge, setAuditModeBadge] = useState('Demo preset');
 
   const [scopeMemory, setScopeMemory] = useState(loadMemory);
+  const [clientRegistry, setClientRegistry] = useState(loadClientRegistry);
   const scopeMemoryRef = useRef(scopeMemory);
   scopeMemoryRef.current = scopeMemory;
   const [gateStore, setGateStore] = useState(loadGateStore);
@@ -472,6 +478,12 @@ export default function App() {
     scopeMemoryRef.current = result.memory;
     setScopeMemory(result.memory);
     saveMemory(result.memory);
+    // Receipt always lands under a known client in the dashboard.
+    setClientRegistry((prev) => {
+      const { registry, added } = addClient(prev, clientName);
+      if (added) saveClientRegistry(registry);
+      return added ? registry : prev;
+    });
     return result.summary;
   };
 
@@ -1098,6 +1110,55 @@ export default function App() {
     );
   }
 
+
+  const dashboardClients = buildClientDashboard(scopeMemory, clientRegistry);
+  const profileSetUp = profileIsSetUp(profile);
+
+  const handleAddClient = (name, note) => {
+    const { registry, client, added } = addClient(clientRegistry, name, note);
+    if (!client) return;
+    setClientRegistry(registry);
+    saveClientRegistry(registry);
+    setForm((f) => ({ ...f, clientName: client.name }));
+    showToast(added ? `Client added: ${client.name}` : `${client.name} is already in your clients`);
+  };
+
+  const handleSelectClient = (client) => {
+    setForm((f) => ({ ...f, clientName: client.name }));
+  };
+
+  // Select client -> fresh requirement in workspace; audit receipt is
+  // recorded under this client via recordScopeMemory.
+  const handleNewRequirement = (client) => {
+    setForm((f) => ({
+      ...f,
+      clientName: client.name,
+      projectTitle: `${client.name} project`,
+      clientChat: '',
+      freelancerName: profile.displayName || f.freelancerName,
+      hourlyRate: profile.hourlyRate || f.hourlyRate,
+    }));
+    setItems([]);
+    setAuditModeBadge('New requirement');
+    setAuditError('');
+    setReplyEdited(false);
+    setMobilePane('chat');
+    setLeftMode('edit');
+    showToast(`New requirement for ${client.name} — paste their ask, then run audit`);
+    document.getElementById('workspace')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleDeleteDashboardClient = (client) => {
+    const nextRegistry = removeClient(clientRegistry, client.name);
+    setClientRegistry(nextRegistry);
+    saveClientRegistry(nextRegistry);
+    const nextMemory = deleteClient(scopeMemoryRef.current, client.name);
+    scopeMemoryRef.current = nextMemory;
+    setScopeMemory(nextMemory);
+    saveMemory(nextMemory);
+    showToast(`Deleted ${client.name} and their receipts from this device`);
+  };
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* Minimal Editorial Header */}
@@ -1226,7 +1287,20 @@ export default function App() {
         </div>
       </header>
 
-      <LandingHero onTryChat={() => setChatOpen(true)} />
+      {!profileSetUp && <LandingHero onTryChat={() => setChatOpen(true)} />}
+      <ClientDashboard
+        profile={profile}
+        priceBook={priceBook}
+        clients={dashboardClients}
+        selectedClientName={form.clientName}
+        profileSetUp={profileSetUp}
+        onOpenProfile={() => setSettingsOpen(true)}
+        onAddClient={handleAddClient}
+        onSelectClient={handleSelectClient}
+        onNewRequirement={handleNewRequirement}
+        onDeleteClient={handleDeleteDashboardClient}
+        onOpenAssistant={() => setChatOpen(true)}
+      />
 
       {/* Main Split-Screen Workspace */}
       <main id="workspace" className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 scroll-mt-20 overflow-x-clip">

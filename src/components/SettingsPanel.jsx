@@ -6,7 +6,9 @@ import { DEFAULT_PRICE_BOOK, isValidUpiId, validatePriceBook, validateProfile } 
 export default function SettingsPanel({ profile, priceBook, onSave, onResetProfile, onResetPriceBook, onClose }) {
   const [form, setForm] = useState(() => ({
     displayName: profile.displayName || '',
+    role: profile.role || '',
     hourlyRate: profile.hourlyRate ?? '',
+    perEditRate: profile.perEditRate ?? '',
     upiId: profile.upiId || '',
     taxRate: profile.taxRate ?? 0,
     advancePct: profile.advancePct ?? 50,
@@ -27,6 +29,10 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
       setError('Hourly rate must be more than 0, or leave it blank.');
       return;
     }
+    if (form.perEditRate !== '' && !(Number(form.perEditRate) > 0)) {
+      setError('Per-edit rate must be more than 0, or leave it blank.');
+      return;
+    }
     if (rows.some((r) => !String(r.label || '').trim())) {
       setError('Every price-book row needs a deliverable name, or delete the row.');
       return;
@@ -39,7 +45,9 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
     onSave(
       validateProfile({
         displayName: form.displayName,
+        role: form.role,
         hourlyRate: form.hourlyRate === '' ? null : Number(form.hourlyRate),
+        perEditRate: form.perEditRate === '' ? null : Number(form.perEditRate),
         upiId: form.upiId,
         taxRate: Number(form.taxRate) || 0,
         advancePct: form.advancePct === '' ? 50 : Number(form.advancePct),
@@ -66,9 +74,9 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
       >
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-lg font-bold text-[#111315]">Settings</h2>
+            <h2 className="text-lg font-bold text-[#111315]">Your profile &amp; rates</h2>
             <p className="text-xs text-[#5C636E] mt-0.5">
-              Saved on this device. Chat and workspace use these defaults; anything you type
+              Device-local profile — no account or password. Chat and workspace use these defaults; anything you type
               explicitly overrides them.
             </p>
           </div>
@@ -95,6 +103,29 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
                 onChange={(e) => setField('displayName', e.target.value)}
                 placeholder="e.g. Harshith Koyilada"
                 className={inputCls}
+              />
+            </div>
+            <div>
+              <label htmlFor="profile-role" className={labelCls}>What you do</label>
+              <input
+                id="profile-role"
+                value={form.role}
+                onChange={(e) => setField('role', e.target.value)}
+                placeholder="e.g. Freelance video editor"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label htmlFor="profile-per-edit" className={labelCls}>Rate per edit (₹)</label>
+              <input
+                id="profile-per-edit"
+                type="number"
+                min="0"
+                inputMode="numeric"
+                value={form.perEditRate}
+                onChange={(e) => setField('perEditRate', e.target.value)}
+                placeholder="2000"
+                className={`${inputCls} font-mono`}
               />
             </div>
             <div>
@@ -258,7 +289,7 @@ export default function SettingsPanel({ profile, priceBook, onSave, onResetProfi
             type="button"
             onClick={() => {
               const p = onResetProfile();
-              setForm({ displayName: '', hourlyRate: '', upiId: '', taxRate: 0, advancePct: 50 });
+              setForm({ displayName: '', role: '', hourlyRate: '', perEditRate: '', upiId: '', taxRate: 0, advancePct: 50 });
               setError('');
               return p;
             }}
